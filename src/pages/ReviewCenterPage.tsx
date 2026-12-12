@@ -5,10 +5,13 @@ import {
   ClipboardCheck,
   Cpu,
   Loader2,
+  Lock,
+  LogIn,
   Radio,
   Search,
   X,
 } from 'lucide-react';
+import { isReviewerRole } from '../components/AuthModal.tsx';
 import { DuplicateAssessmentPanel } from '../components/DuplicateAssessmentPanel.tsx';
 import { EvidenceImage } from '../components/EvidenceImage.tsx';
 import {
@@ -24,6 +27,7 @@ import type {
   ReviewStatus,
   SeverityLevel,
   UpdateReviewPayload,
+  UserRole,
 } from '../types/incident.ts';
 
 interface ReviewCenterPageProps {
@@ -32,6 +36,9 @@ interface ReviewCenterPageProps {
   onSelectIncident: (id: string) => void;
   onUpdateReview: (id: string, payload: UpdateReviewPayload) => Promise<void>;
   onSubmitDuplicateReview: (id: string, payload: DuplicateReviewPayload) => Promise<void>;
+  isAuthenticated?: boolean;
+  userRole?: UserRole | null;
+  onRequireAuth?: () => void;
 }
 
 type QueueViewMode = 'pending' | 'verified' | 'dismissed' | 'duplicates' | 'all';
@@ -61,7 +68,11 @@ export function ReviewCenterPage({
   onSelectIncident,
   onUpdateReview,
   onSubmitDuplicateReview,
+  isAuthenticated = false,
+  userRole = null,
+  onRequireAuth,
 }: ReviewCenterPageProps) {
+  const canReview = Boolean(isAuthenticated) && isReviewerRole(userRole);
   const [queueMode, setQueueMode] = useState<QueueViewMode>('pending');
   const [searchQuery, setSearchQuery] = useState('');
   const [originFilter, setOriginFilter] = useState<OriginFilter>('all');
@@ -167,7 +178,7 @@ export function ReviewCenterPage({
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!activeIncident) return;
+    if (!activeIncident || !canReview) return;
 
     const trimmedReviewer = reviewerName.trim();
     if (!trimmedReviewer) {
@@ -559,6 +570,46 @@ export function ReviewCenterPage({
                   </span>
                 </div>
 
+                {!canReview && (
+                  <div
+                    role="status"
+                    className="rounded-lg bg-slate-50 border border-slate-200/90 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-slate-700"
+                  >
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      <Lock className="w-4 h-4 text-slate-500 shrink-0 mt-0.5" aria-hidden="true" />
+                      <p className="leading-relaxed">
+                        {isAuthenticated ? (
+                          <>
+                            <strong className="font-semibold text-[#0F2740]">
+                              Reviewer permissions required.
+                            </strong>{' '}
+                            Signed in as Citizen — reviewer or admin permissions are required to
+                            record verification decisions.
+                          </>
+                        ) : (
+                          <>
+                            <strong className="font-semibold text-[#0F2740]">
+                              Reviewer sign-in required.
+                            </strong>{' '}
+                            You can browse the review queue in read-only mode; sign in with a
+                            reviewer account to save verification decisions.
+                          </>
+                        )}
+                      </p>
+                    </div>
+                    {!isAuthenticated && onRequireAuth && (
+                      <button
+                        type="button"
+                        onClick={onRequireAuth}
+                        className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#0F2740] hover:bg-[#173A59] text-white text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        <LogIn className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>Sign In</span>
+                      </button>
+                    )}
+                  </div>
+                )}
+
                 {/* Status Action Selector Buttons */}
                 <div>
                   <span className="block text-xs font-semibold text-slate-700 mb-2">
@@ -575,9 +626,10 @@ export function ReviewCenterPage({
                         <button
                           key={choice.value}
                           type="button"
+                          disabled={!canReview || saving}
                           onClick={() => setReviewStatus(choice.value)}
                           aria-pressed={active}
-                          className={`text-left p-2.5 rounded-lg border transition-colors cursor-pointer ${
+                          className={`text-left p-2.5 rounded-lg border transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed ${
                             active
                               ? 'border-[#0F9488] bg-[#F0FDFA]'
                               : 'border-slate-200 bg-white hover:bg-slate-50'
@@ -606,8 +658,9 @@ export function ReviewCenterPage({
                     <select
                       id="review-severity"
                       value={severity}
+                      disabled={!canReview || saving}
                       onChange={(e) => setSeverity(e.target.value as SeverityLevel)}
-                      className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-[#0F9488]"
+                      className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-[#0F9488] disabled:bg-slate-50 disabled:text-slate-500"
                     >
                       <option value="critical">Critical</option>
                       <option value="high">High</option>
@@ -627,10 +680,11 @@ export function ReviewCenterPage({
                       id="reviewer-name"
                       type="text"
                       value={reviewerName}
+                      disabled={!canReview || saving}
                       onChange={(e) => setReviewerName(e.target.value)}
                       required
                       maxLength={100}
-                      className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-[#0F9488]"
+                      className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-[#0F9488] disabled:bg-slate-50 disabled:text-slate-500"
                     />
                   </div>
                 </div>
@@ -646,9 +700,10 @@ export function ReviewCenterPage({
                     id="reviewer-notes"
                     rows={3}
                     value={reviewerNotes}
+                    disabled={!canReview || saving}
                     onChange={(e) => setReviewerNotes(e.target.value)}
                     placeholder="Document gauge corroboration, visual confirmation, or rationale for verification status..."
-                    className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-[#0F9488]"
+                    className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-[#0F9488] disabled:bg-slate-50 disabled:text-slate-500"
                   />
                 </div>
 
@@ -675,11 +730,17 @@ export function ReviewCenterPage({
                   </p>
                   <button
                     type="submit"
-                    disabled={saving}
-                    className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg bg-[#0F9488] hover:bg-[#0D7F75] disabled:opacity-60 text-white text-sm font-semibold transition-colors cursor-pointer shrink-0"
+                    disabled={saving || !canReview}
+                    className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg bg-[#0F9488] hover:bg-[#0D7F75] disabled:opacity-60 text-white text-sm font-semibold transition-colors cursor-pointer disabled:cursor-not-allowed shrink-0"
                   >
                     {saving && <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />}
-                    <span>{saving ? 'Saving Decision...' : 'Save Verification Decision'}</span>
+                    <span>
+                      {!canReview
+                        ? 'Reviewer Access Required'
+                        : saving
+                          ? 'Saving Decision...'
+                          : 'Save Verification Decision'}
+                    </span>
                   </button>
                 </div>
               </form>
@@ -692,6 +753,9 @@ export function ReviewCenterPage({
                     allIncidents={incidents}
                     onSelectIncident={onSelectIncident}
                     onSubmitDuplicateReview={onSubmitDuplicateReview}
+                    canReview={canReview}
+                    isAuthenticated={isAuthenticated}
+                    onRequireAuth={onRequireAuth}
                   />
                 </div>
               )}

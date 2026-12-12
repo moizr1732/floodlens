@@ -9,14 +9,24 @@ import {
   Layers,
   LayoutDashboard,
   ListFilter,
+  Loader2,
+  LogIn,
+  LogOut,
   Map as MapIcon,
   Menu,
   RefreshCw,
   RotateCcw,
+  UserCheck,
   Waves,
   X,
 } from 'lucide-react';
+import {
+  formatUserRoleLabel,
+  getRoleBadgeClasses,
+  isReviewerRole,
+} from './AuthModal.tsx';
 import { formatRelativeTime } from './SeverityIndicator.tsx';
+import type { AuthenticatedUser, UserRole } from '../types/incident.ts';
 
 export type NavRoute =
   | 'overview'
@@ -46,6 +56,11 @@ interface LayoutProps {
   isResetting: boolean;
   resetFeedback: ResetFeedback | null;
   onDismissResetFeedback: () => void;
+  authUser?: AuthenticatedUser | null;
+  authRole?: UserRole | null;
+  authLoading?: boolean;
+  onOpenAuthModal?: () => void;
+  onSignOut?: () => Promise<void> | void;
   children: ReactNode;
 }
 
@@ -94,10 +109,18 @@ export function Layout({
   isResetting,
   resetFeedback,
   onDismissResetFeedback,
+  authUser = null,
+  authRole = null,
+  authLoading = false,
+  onOpenAuthModal,
+  onSignOut,
   children,
 }: LayoutProps) {
   const [mobileOpen, setMobileOpen] = useState(false);
   const [confirmingReset, setConfirmingReset] = useState(false);
+  const [signingOut, setSigningOut] = useState(false);
+
+  const canResetDemo = Boolean(authUser) && isReviewerRole(authRole);
 
   // Dismiss mobile drawer with Escape key
   useEffect(() => {
@@ -119,6 +142,16 @@ export function Layout({
   const handleConfirmReset = async () => {
     setConfirmingReset(false);
     await onResetDemo();
+  };
+
+  const handleHeaderSignOut = async () => {
+    if (!onSignOut || signingOut) return;
+    setSigningOut(true);
+    try {
+      await onSignOut();
+    } finally {
+      setSigningOut(false);
+    }
   };
 
   const sidebarContent = (
@@ -251,46 +284,64 @@ export function Layout({
             </div>
           )}
 
-          {confirmingReset ? (
-            <div className="space-y-2 pt-1 border-t border-white/10">
-              <p className="text-[11px] text-amber-200 leading-snug">
-                Restore baseline synthetic DEMO records? Submitted field reports may be overwritten.
-              </p>
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  onClick={() => setConfirmingReset(false)}
-                  disabled={isResetting}
-                  className="px-2.5 py-1.5 rounded-md text-xs font-medium text-slate-200 bg-[#0F2740] hover:bg-[#0B1D30] transition-colors cursor-pointer whitespace-nowrap"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void handleConfirmReset()}
-                  disabled={isResetting}
-                  className="px-2.5 py-1.5 rounded-md text-xs font-medium text-white bg-red-600 hover:bg-red-700 disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
-                >
-                  {isResetting ? 'Resetting...' : 'Confirm'}
-                </button>
+          {canResetDemo ? (
+            confirmingReset ? (
+              <div className="space-y-2 pt-1 border-t border-white/10">
+                <p className="text-[11px] text-amber-200 leading-snug">
+                  Restore baseline synthetic DEMO records? Submitted field reports may be overwritten.
+                </p>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setConfirmingReset(false)}
+                    disabled={isResetting}
+                    className="px-2.5 py-1.5 rounded-md text-xs font-medium text-slate-200 bg-[#0F2740] hover:bg-[#0B1D30] transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleConfirmReset()}
+                    disabled={isResetting}
+                    className="px-2.5 py-1.5 rounded-md text-xs font-medium text-white bg-red-600 hover:bg-red-700 disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    {isResetting ? 'Resetting...' : 'Confirm'}
+                  </button>
+                </div>
               </div>
-            </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  onDismissResetFeedback();
+                  setConfirmingReset(true);
+                }}
+                disabled={isResetting}
+                className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-md text-xs font-medium text-slate-100 bg-[#0F2740] hover:bg-[#0B1D30] border border-white/10 disabled:opacity-50 transition-colors whitespace-nowrap cursor-pointer"
+              >
+                <RotateCcw
+                  className={`w-3.5 h-3.5 ${isResetting ? 'animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+                <span>{isResetting ? 'Resetting...' : 'Reset Demo Data'}</span>
+              </button>
+            )
           ) : (
-            <button
-              type="button"
-              onClick={() => {
-                onDismissResetFeedback();
-                setConfirmingReset(true);
-              }}
-              disabled={isResetting}
-              className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-md text-xs font-medium text-slate-100 bg-[#0F2740] hover:bg-[#0B1D30] border border-white/10 disabled:opacity-50 transition-colors whitespace-nowrap cursor-pointer"
-            >
-              <RotateCcw
-                className={`w-3.5 h-3.5 ${isResetting ? 'animate-spin' : ''}`}
-                aria-hidden="true"
-              />
-              <span>{isResetting ? 'Resetting...' : 'Reset Demo Data'}</span>
-            </button>
+            <div className="pt-2 border-t border-white/10 flex items-center justify-between gap-2 text-[11px] text-slate-300/90">
+              <span>Reviewer access required for demo reset.</span>
+              {!authUser && onOpenAuthModal && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileOpen(false);
+                    onOpenAuthModal();
+                  }}
+                  className="font-semibold text-[#5EEAD4] hover:text-white whitespace-nowrap cursor-pointer"
+                >
+                  Sign In
+                </button>
+              )}
+            </div>
           )}
         </div>
       </div>
@@ -362,8 +413,8 @@ export function Layout({
             </div>
           </div>
 
-          {/* Right Zone: Manual Refresh + Primary Action */}
-          <div className="flex items-center gap-2.5 shrink-0">
+          {/* Right Zone: Manual Refresh + Primary Action + Compact Auth Control */}
+          <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
               onClick={onRefresh}
@@ -374,7 +425,7 @@ export function Layout({
                   : 'Refresh incidents from server'
               }
               aria-label="Refresh incident data"
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-[#0F2740] text-xs sm:text-sm font-medium disabled:opacity-50 transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-[#0F2740] text-xs sm:text-sm font-medium disabled:opacity-50 transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer"
             >
               <RefreshCw
                 className={`w-4 h-4 text-slate-500 shrink-0 ${
@@ -382,7 +433,7 @@ export function Layout({
                 }`}
                 aria-hidden="true"
               />
-              <span className="hidden sm:inline">
+              <span className="hidden md:inline">
                 {isRefreshing ? 'Refreshing...' : 'Refresh'}
               </span>
             </button>
@@ -390,11 +441,73 @@ export function Layout({
             <button
               type="button"
               onClick={() => onNavigate('submit')}
-              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#0F9488] hover:bg-[#0D7F75] text-white text-xs sm:text-sm font-semibold transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex items-center gap-1.5 sm:gap-2 px-3 sm:px-4 py-2 rounded-lg bg-[#0F9488] hover:bg-[#0D7F75] text-white text-xs sm:text-sm font-semibold transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer"
             >
               <FilePlus2 className="w-4 h-4 shrink-0" aria-hidden="true" />
               <span>Submit Report</span>
             </button>
+
+            {/* Compact Sign In / Account Control */}
+            {authLoading ? (
+              <span
+                role="status"
+                aria-label="Checking authentication status"
+                className="inline-flex items-center gap-1.5 px-2.5 py-2 rounded-lg border border-slate-200 bg-slate-50 text-slate-500 text-xs font-medium whitespace-nowrap shrink-0"
+              >
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#0F9488]" aria-hidden="true" />
+                <span className="hidden sm:inline">Auth...</span>
+              </span>
+            ) : authUser ? (
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={onOpenAuthModal}
+                  title={`Signed in as ${authUser.email || authUser.uid} (${formatUserRoleLabel(authRole)})`}
+                  aria-label={`Account: ${authUser.email || authUser.uid}, role ${formatUserRoleLabel(authRole)}`}
+                  className="inline-flex items-center gap-2 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs text-[#0F2740] transition-colors cursor-pointer max-w-[200px] sm:max-w-[250px]"
+                >
+                  <UserCheck className="w-3.5 h-3.5 text-[#0F9488] shrink-0" aria-hidden="true" />
+                  <span className="hidden sm:inline font-medium truncate">
+                    {authUser.email || authUser.displayName || authUser.uid}
+                  </span>
+                  <span
+                    className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold leading-none shrink-0 ${getRoleBadgeClasses(
+                      authRole
+                    )}`}
+                  >
+                    {formatUserRoleLabel(authRole)}
+                  </span>
+                </button>
+                {onSignOut && (
+                  <button
+                    type="button"
+                    onClick={() => void handleHeaderSignOut()}
+                    disabled={signingOut}
+                    title="Sign out"
+                    aria-label="Sign out"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 hover:text-[#0F2740] text-xs font-medium disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    {signingOut ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
+                    )}
+                    <span className="hidden xl:inline">Sign Out</span>
+                  </button>
+                )}
+              </div>
+            ) : (
+              onOpenAuthModal && (
+                <button
+                  type="button"
+                  onClick={onOpenAuthModal}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-[#0F2740] text-xs sm:text-sm font-semibold transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <LogIn className="w-4 h-4 text-[#0F9488] shrink-0" aria-hidden="true" />
+                  <span>Sign In</span>
+                </button>
+              )
+            )}
           </div>
         </header>
 

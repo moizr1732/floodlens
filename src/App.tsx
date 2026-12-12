@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useState } from 'react';
 import { motion, MotionConfig } from 'motion/react';
 import { AlertCircle, RefreshCw, X } from 'lucide-react';
+import { AuthModal } from './components/AuthModal.tsx';
 import { CopilotDrawer } from './components/CopilotDrawer.tsx';
 import { Layout, type NavRoute, type ResetFeedback } from './components/Layout.tsx';
+import { useAuth } from './contexts/AuthContext.tsx';
 import { AnalyticsPage } from './pages/AnalyticsPage.tsx';
 import { IncidentDetailsPage } from './pages/IncidentDetailsPage.tsx';
 import { IncidentQueuePage } from './pages/IncidentQueuePage.tsx';
@@ -43,7 +45,7 @@ function formatResetErrorMessage(err: unknown): string {
   const raw = err instanceof Error ? err.message : '';
   const lower = raw.toLowerCase();
 
-  if (lower.includes('403') || lower.includes('production') || lower.includes('disabled')) {
+  if (lower.includes('production') || lower.includes('disabled')) {
     return 'Demo reset is disabled in production mode (HTTP 403).';
   }
   if (lower.includes('429') || lower.includes('rate limit') || lower.includes('too many')) {
@@ -53,6 +55,8 @@ function formatResetErrorMessage(err: unknown): string {
 }
 
 export default function App() {
+  const { user, role, authLoading, isAuthenticated, signOut } = useAuth();
+  const [authModalOpen, setAuthModalOpen] = useState(false);
   const [route, setRoute] = useState<NavRoute>('overview');
   const [incidents, setIncidents] = useState<Incident[]>([]);
   const [health, setHealth] = useState<HealthStatus | null>(null);
@@ -210,6 +214,11 @@ export default function App() {
         isResetting={isResetting}
         resetFeedback={resetFeedback}
         onDismissResetFeedback={() => setResetFeedback(null)}
+        authUser={user}
+        authRole={role}
+        authLoading={authLoading}
+        onOpenAuthModal={() => setAuthModalOpen(true)}
+        onSignOut={signOut}
       >
         {refreshError && (
           <div
@@ -314,6 +323,8 @@ export default function App() {
                 geminiConfigured={Boolean(health?.geminiConfigured)}
                 onSubmitReport={handleSubmitReport}
                 onCancel={() => setRoute('queue')}
+                isAuthenticated={isAuthenticated}
+                onRequireAuth={() => setAuthModalOpen(true)}
               />
             )}
 
@@ -327,6 +338,9 @@ export default function App() {
                 onOpenReview={handleOpenInReview}
                 onRunAnalysis={handleRunAnalysis}
                 onSubmitDuplicateReview={handleSubmitDuplicateReview}
+                isAuthenticated={isAuthenticated}
+                userRole={role}
+                onRequireAuth={() => setAuthModalOpen(true)}
               />
             )}
 
@@ -337,6 +351,9 @@ export default function App() {
                 onSelectIncident={handleSelectIncident}
                 onUpdateReview={handleUpdateReview}
                 onSubmitDuplicateReview={handleSubmitDuplicateReview}
+                isAuthenticated={isAuthenticated}
+                userRole={role}
+                onRequireAuth={() => setAuthModalOpen(true)}
               />
             )}
 
@@ -354,7 +371,11 @@ export default function App() {
         incidents={incidents}
         geminiConfigured={Boolean(health?.geminiConfigured)}
         onSelectIncident={handleSelectIncident}
+        isAuthenticated={isAuthenticated}
+        onRequireAuth={() => setAuthModalOpen(true)}
       />
+
+      <AuthModal isOpen={authModalOpen} onClose={() => setAuthModalOpen(false)} />
     </MotionConfig>
   );
 }

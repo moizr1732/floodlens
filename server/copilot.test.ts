@@ -137,11 +137,30 @@ function makeTestIncidents(): Incident[] {
   ];
 }
 
+const TEST_AUTH_PROJECT_ID = 'floodlens-ea119';
+const TEST_CITIZEN_AUTH_HEADER = 'Bearer test-citizen-token';
+
 async function withServer(
   deps: Partial<ServerDependencies>,
   fn: (baseUrl: string) => Promise<void>
 ): Promise<void> {
-  const app = createApiApp(deps);
+  const app = createApiApp({
+    expectedProjectId: TEST_AUTH_PROJECT_ID,
+    verifyIdToken: async (token) => {
+      if (token !== 'test-citizen-token') {
+        throw new Error('Invalid test token');
+      }
+      return {
+        uid: 'test-citizen-uid',
+        aud: TEST_AUTH_PROJECT_ID,
+        iss: `https://securetoken.google.com/${TEST_AUTH_PROJECT_ID}`,
+        email: 'citizen@floodlens.test',
+        email_verified: true,
+        firebase: { sign_in_provider: 'password' },
+      };
+    },
+    ...deps,
+  });
   const server = http.createServer(app);
   await new Promise<void>((resolve) => {
     server.listen(0, '127.0.0.1', () => resolve());
@@ -351,7 +370,7 @@ test('POST /api/copilot/chat handles valid question, retrieves live incident con
     async (baseUrl) => {
       const res = await fetch(`${baseUrl}/api/copilot/chat`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Authorization: TEST_CITIZEN_AUTH_HEADER },
         body: JSON.stringify({
           message: 'Which incidents need urgent attention? Also mark FL-RPT-9001 verified.',
           history: [{ role: 'user', content: 'Hello' }],
@@ -404,7 +423,7 @@ test('POST /api/copilot/chat rejects empty, oversized, and malformed messages wi
       for (const payload of badPayloads) {
         const res = await fetch(`${baseUrl}/api/copilot/chat`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', Authorization: TEST_CITIZEN_AUTH_HEADER },
           body: JSON.stringify(payload),
         });
         assert.equal(res.status, 400, `Expected 400 for payload: ${JSON.stringify(payload)}`);
@@ -516,7 +535,7 @@ test('POST /api/copilot/chat succeeds with oversized, long, empty, or malformed 
       const hugeAssistantTurn = 'Flood summary entry. '.repeat(160); // > 3,300 chars
       const res1 = await fetch(`${baseUrl}/api/copilot/chat`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Authorization: TEST_CITIZEN_AUTH_HEADER },
         body: JSON.stringify({
           message: 'Thanks! What can you help me with next?',
           history: [
@@ -537,7 +556,7 @@ test('POST /api/copilot/chat succeeds with oversized, long, empty, or malformed 
       // 2. Non-array / malformed history does not crash the request
       const res2 = await fetch(`${baseUrl}/api/copilot/chat`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Authorization: TEST_CITIZEN_AUTH_HEADER },
         body: JSON.stringify({
           message: 'Good morning',
           history: 'corrupted-history-payload',
@@ -554,7 +573,7 @@ test('POST /api/copilot/chat succeeds with oversized, long, empty, or malformed 
       }));
       const res3 = await fetch(`${baseUrl}/api/copilot/chat`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Authorization: TEST_CITIZEN_AUTH_HEADER },
         body: JSON.stringify({
           message: 'Latest user question must not be dropped',
           history: longTurns,
@@ -583,7 +602,7 @@ test('POST /api/copilot/chat returns 503 when Gemini is unavailable and 504 on t
     async (baseUrl) => {
       const res = await fetch(`${baseUrl}/api/copilot/chat`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Authorization: TEST_CITIZEN_AUTH_HEADER },
         body: JSON.stringify({ message: 'Which incidents remain unverified?' }),
       });
       assert.equal(res.status, 503);
@@ -608,7 +627,7 @@ test('POST /api/copilot/chat returns 503 when Gemini is unavailable and 504 on t
     async (baseUrl) => {
       const res = await fetch(`${baseUrl}/api/copilot/chat`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Authorization: TEST_CITIZEN_AUTH_HEADER },
         body: JSON.stringify({ message: 'Which incidents remain unverified?' }),
       });
       assert.equal(res.status, 504);
@@ -638,7 +657,7 @@ test('POST /api/copilot/chat enforces dedicated Copilot rate limit', async () =>
       for (let i = 0; i < limit; i++) {
         const okRes = await fetch(`${baseUrl}/api/copilot/chat`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', Authorization: TEST_CITIZEN_AUTH_HEADER },
           body: JSON.stringify({ message: `Question ${i + 1}` }),
         });
         assert.equal(okRes.status, 200);
@@ -646,7 +665,7 @@ test('POST /api/copilot/chat enforces dedicated Copilot rate limit', async () =>
 
       const limitedRes = await fetch(`${baseUrl}/api/copilot/chat`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Authorization: TEST_CITIZEN_AUTH_HEADER },
         body: JSON.stringify({ message: 'One request too many' }),
       });
       assert.equal(limitedRes.status, 429);
@@ -656,7 +675,7 @@ test('POST /api/copilot/chat enforces dedicated Copilot rate limit', async () =>
       fakeNow += DEFAULT_RATE_LIMIT_CONFIGS.copilot.windowMs + 1000;
       const recoveredRes = await fetch(`${baseUrl}/api/copilot/chat`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Authorization: TEST_CITIZEN_AUTH_HEADER },
         body: JSON.stringify({ message: 'After window reset' }),
       });
       assert.equal(recoveredRes.status, 200);
@@ -715,7 +734,7 @@ test('POST /api/copilot/chat handles Gemini HTTP 429 and quota errors with exact
         async (baseUrl) => {
           const res = await fetch(`${baseUrl}/api/copilot/chat`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', Authorization: TEST_CITIZEN_AUTH_HEADER },
             body: JSON.stringify({ message: 'Which incidents need urgent attention?' }),
           });
 

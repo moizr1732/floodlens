@@ -170,7 +170,24 @@ async function withTestServer(
   run: (baseUrl: string, store: Incident[]) => Promise<void>
 ) {
   const store = deepClone(seed);
+  const testProjectId = 'floodlens-ea119';
   const app = createApiApp({
+    expectedProjectId: testProjectId,
+    verifyIdToken: async (token) => {
+      if (token !== 'test-reviewer-token') {
+        throw new Error('Invalid test token');
+      }
+      return {
+        uid: 'test-reviewer-uid',
+        aud: testProjectId,
+        iss: `https://securetoken.google.com/${testProjectId}`,
+        email: 'reviewer@floodlens.test',
+        email_verified: true,
+        name: 'Integration Test Reviewer',
+        role: 'reviewer',
+        firebase: { sign_in_provider: 'password' },
+      };
+    },
     listIncidents: async () => ({
       incidents: deepClone(store),
       source: 'json_fallback',
@@ -209,9 +226,23 @@ async function withTestServer(
   }
   const baseUrl = `http://127.0.0.1:${address.port}`;
 
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = ((input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (url.startsWith(baseUrl)) {
+      const headers = new Headers(init?.headers);
+      if (!headers.has('authorization')) {
+        headers.set('Authorization', 'Bearer test-reviewer-token');
+      }
+      return originalFetch(input, { ...init, headers });
+    }
+    return originalFetch(input, init);
+  }) as typeof fetch;
+
   try {
     await run(baseUrl, store);
   } finally {
+    globalThis.fetch = originalFetch;
     await new Promise<void>((resolve, reject) =>
       server.close((err) => (err ? reject(err) : resolve()))
     );

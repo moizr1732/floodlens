@@ -10,6 +10,7 @@ import {
   GitCompareArrows,
   Loader2,
   Lock,
+  LogIn,
   MapPin,
   ShieldCheck,
 } from 'lucide-react';
@@ -33,6 +34,9 @@ interface DuplicateAssessmentPanelProps {
   allIncidents: Incident[];
   onSelectIncident?: (id: string) => void;
   onSubmitDuplicateReview?: (id: string, payload: DuplicateReviewPayload) => Promise<void>;
+  canReview?: boolean;
+  isAuthenticated?: boolean;
+  onRequireAuth?: () => void;
 }
 
 const RELATIONSHIP_META: Record<DuplicateRelationship, { label: string; textClass: string }> = {
@@ -87,6 +91,9 @@ export function DuplicateAssessmentPanel({
   allIncidents,
   onSelectIncident,
   onSubmitDuplicateReview,
+  canReview = false,
+  isAuthenticated = false,
+  onRequireAuth,
 }: DuplicateAssessmentPanelProps) {
   const assessment = incident.duplicateAssessment;
   const status = assessment?.status ?? 'none';
@@ -156,7 +163,7 @@ export function DuplicateAssessmentPanel({
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!onSubmitDuplicateReview || status !== 'possible_duplicate') return;
+    if (!canReview || !onSubmitDuplicateReview || status !== 'possible_duplicate') return;
 
     setErrorMessage(null);
     setSuccessMessage(null);
@@ -263,6 +270,7 @@ export function DuplicateAssessmentPanel({
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             {status === 'possible_duplicate' &&
+              canReview &&
               onSubmitDuplicateReview &&
               decision === 'confirmed_duplicate' &&
               isEligiblePrimary && (
@@ -552,7 +560,49 @@ export function DuplicateAssessmentPanel({
         )}
 
         {/* Human Duplicate Review Form (only when awaiting resolution) */}
-        {status === 'possible_duplicate' && onSubmitDuplicateReview && (
+        {status === 'possible_duplicate' && onSubmitDuplicateReview && !canReview && (
+          <div
+            role="status"
+            className="border-t border-slate-200 pt-5"
+          >
+            <div className="rounded-lg bg-slate-50 border border-slate-200/90 px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-slate-700">
+              <div className="flex items-start gap-2.5 min-w-0">
+                <Lock className="w-4 h-4 text-slate-500 shrink-0 mt-0.5" aria-hidden="true" />
+                <p className="leading-relaxed">
+                  {isAuthenticated ? (
+                    <>
+                      <strong className="font-semibold text-[#0F2740]">
+                        Reviewer permissions required.
+                      </strong>{' '}
+                      Your current Citizen account can inspect duplicate candidates, while reviewers
+                      and admins can confirm or dismiss duplicate flags.
+                    </>
+                  ) : (
+                    <>
+                      <strong className="font-semibold text-[#0F2740]">
+                        Reviewer sign-in required.
+                      </strong>{' '}
+                      Sign in with a reviewer or admin account to record a duplicate review
+                      decision.
+                    </>
+                  )}
+                </p>
+              </div>
+              {!isAuthenticated && onRequireAuth && (
+                <button
+                  type="button"
+                  onClick={onRequireAuth}
+                  className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#0F2740] hover:bg-[#173A59] text-white text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <LogIn className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Sign In</span>
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {status === 'possible_duplicate' && onSubmitDuplicateReview && canReview && (
           <form onSubmit={handleSubmit} className="border-t border-slate-200 pt-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">

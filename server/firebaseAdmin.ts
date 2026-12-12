@@ -1,4 +1,5 @@
 import { getApp, getApps, initializeApp, type App } from 'firebase-admin/app';
+import { getAuth, type Auth } from 'firebase-admin/auth';
 import { getFirestore, type Firestore } from 'firebase-admin/firestore';
 
 const DEFAULT_PROJECT_ID = 'floodlens-ea119';
@@ -10,12 +11,20 @@ export function getFirebaseProjectId(): string {
 
 let cachedApp: App | null = null;
 let cachedDb: Firestore | null = null;
+let cachedAuth: Auth | null = null;
 
 export function getFirebaseAdminApp(): App {
   if (cachedApp) return cachedApp;
   const projectId = getFirebaseProjectId();
   cachedApp = getApps().length ? getApp() : initializeApp({ projectId });
   return cachedApp;
+}
+
+export function getFirebaseAuth(): Auth {
+  if (cachedAuth) return cachedAuth;
+  const app = getFirebaseAdminApp();
+  cachedAuth = getAuth(app);
+  return cachedAuth;
 }
 
 export function getFirestoreDb(): Firestore {

@@ -10,12 +10,15 @@ import {
   FileText,
   HelpCircle,
   Loader2,
+  Lock,
+  LogIn,
   MapPin,
   Maximize2,
   ShieldAlert,
   UserCheck,
   X,
 } from 'lucide-react';
+import { isReviewerRole } from '../components/AuthModal.tsx';
 import { DuplicateAssessmentPanel } from '../components/DuplicateAssessmentPanel.tsx';
 import { EvidenceImage } from '../components/EvidenceImage.tsx';
 import {
@@ -29,6 +32,7 @@ import type {
   ConfidenceLevel,
   DuplicateReviewPayload,
   Incident,
+  UserRole,
 } from '../types/incident.ts';
 
 interface IncidentDetailsPageProps {
@@ -40,6 +44,9 @@ interface IncidentDetailsPageProps {
   onOpenReview: (id: string) => void;
   onRunAnalysis: (id: string) => Promise<void>;
   onSubmitDuplicateReview: (id: string, payload: DuplicateReviewPayload) => Promise<void>;
+  isAuthenticated?: boolean;
+  userRole?: UserRole | null;
+  onRequireAuth?: () => void;
 }
 
 const CONFIDENCE_META: Record<
@@ -71,7 +78,11 @@ export function IncidentDetailsPage({
   onOpenReview,
   onRunAnalysis,
   onSubmitDuplicateReview,
+  isAuthenticated = false,
+  userRole = null,
+  onRequireAuth,
 }: IncidentDetailsPageProps) {
+  const canReview = Boolean(isAuthenticated) && isReviewerRole(userRole);
   const [analyzing, setAnalyzing] = useState(false);
   const [analysisError, setAnalysisError] = useState<string | null>(null);
   const [analysisErrorIsQuota, setAnalysisErrorIsQuota] = useState(false);
@@ -128,6 +139,7 @@ export function IncidentDetailsPage({
   }
 
   const handleAnalyze = async () => {
+    if (!canReview) return;
     setAnalyzing(true);
     setAnalysisError(null);
     setAnalysisErrorIsQuota(false);
@@ -206,8 +218,15 @@ export function IncidentDetailsPage({
           <button
             type="button"
             onClick={handleAnalyze}
-            disabled={analyzing}
-            className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-[#0F9488] hover:bg-[#0D7F75] disabled:opacity-60 text-white text-sm font-semibold transition-colors whitespace-nowrap cursor-pointer"
+            disabled={analyzing || !canReview}
+            title={
+              canReview
+                ? undefined
+                : isAuthenticated
+                  ? 'Reviewer or admin permissions are required to run Gemini analysis'
+                  : 'Sign in with a reviewer account to run Gemini analysis'
+            }
+            className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-[#0F9488] hover:bg-[#0D7F75] disabled:opacity-55 text-white text-sm font-semibold transition-colors whitespace-nowrap cursor-pointer disabled:cursor-not-allowed"
           >
             {analyzing ? (
               <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
@@ -375,6 +394,32 @@ export function IncidentDetailsPage({
             </div>
 
             <div className="p-5 space-y-4">
+              {!canReview && (
+                <div
+                  role="status"
+                  className="rounded-lg bg-slate-50 border border-slate-200/90 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-700"
+                >
+                  <span className="inline-flex items-center gap-1.5 min-w-0">
+                    <Lock className="w-3.5 h-3.5 text-slate-500 shrink-0" aria-hidden="true" />
+                    <span>
+                      {isAuthenticated
+                        ? 'Reviewer permissions are required to trigger or re-run Gemini AI analysis.'
+                        : 'Reviewer sign-in is required to trigger or re-run Gemini AI analysis.'}
+                    </span>
+                  </span>
+                  {!isAuthenticated && onRequireAuth && (
+                    <button
+                      type="button"
+                      onClick={onRequireAuth}
+                      className="inline-flex items-center gap-1 font-semibold text-[#0F9488] hover:text-[#0D7F75] whitespace-nowrap cursor-pointer"
+                    >
+                      <LogIn className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Sign In</span>
+                    </button>
+                  )}
+                </div>
+              )}
+
               {displayError && (
                 <div
                   role="alert"
@@ -650,6 +695,9 @@ export function IncidentDetailsPage({
         allIncidents={allIncidents}
         onSelectIncident={onSelectIncident}
         onSubmitDuplicateReview={onSubmitDuplicateReview}
+        canReview={canReview}
+        isAuthenticated={isAuthenticated}
+        onRequireAuth={onRequireAuth}
       />
 
       {/* Keyboard-Accessible Evidence Lightbox */}

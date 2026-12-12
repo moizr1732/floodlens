@@ -45,7 +45,10 @@ import {
   validateJsonObjectBody,
   validateQueryParams,
 } from './server/rateLimiter.ts';
+import { createAuthMiddlewares, type VerifyIdTokenFn } from './server/authMiddleware.ts';
+import { createSecurityHeadersMiddleware } from './server/securityHeaders.ts';
 import type {
+  AuthenticatedUser,
   CopilotChatRequest,
   CopilotHistoryMessage,
   CreateIncidentPayload,
@@ -88,6 +91,9 @@ export interface ServerDependencies {
   isGeminiConfigured: typeof isGeminiConfigured;
   rateLimitClock?: () => number;
   trustProxy?: boolean | number;
+  verifyIdToken?: VerifyIdTokenFn;
+  expectedProjectId?: string;
+  reviewerAllowlistEmails?: string[];
 }
 
 const DEFAULT_DEPS: ServerDependencies = {
@@ -428,9 +434,11 @@ const guardResetDemoProduction: express.RequestHandler = (_req, res, next) => {
 export function createApiApp(customDeps: Partial<ServerDependencies> = {}): express.Express {
   const deps: ServerDependencies = { ...DEFAULT_DEPS, ...customDeps };
   const app = express();
+  app.disable('x-powered-by');
   const trustProxy =
     deps.trustProxy !== undefined ? deps.trustProxy : resolveTrustProxySetting();
   app.set('trust proxy', trustProxy);
+  app.use(createSecurityHeadersMiddleware());
   app.use(express.json({ limit: '10mb' }));
   app.use('/api', validateQueryParams);
 
@@ -471,6 +479,12 @@ export function createApiApp(customDeps: Partial<ServerDependencies> = {}): expr
     }),
     DEFAULT_RATE_LIMIT_CONFIGS.copilot.message
   );
+
+  const { requireAuth, requireReviewer } = createAuthMiddlewares({
+    verifyIdToken: deps.verifyIdToken,
+    expectedProjectId: deps.expectedProjectId,
+    reviewerAllowlistEmails: deps.reviewerAllowlistEmails,
+  });
 
   app.get(
     '/api/health',
@@ -534,12 +548,24 @@ export function createApiApp(customDeps: Partial<ServerDependencies> = {}): expr
     })
   );
 
+  app.get(
+    '/api/auth/me',
+    requireAuth,
+    readRateLimit,
+    asyncHandler(async (_req, res) => {
+      const user = res.locals.authUser as AuthenticatedUser;
+      res.json({ user });
+    })
+  );
+
   app.post(
     '/api/incidents',
+    requireAuth,
     validateJsonObjectBody('Invalid incident report payload.'),
     validateCreateIncidentInput,
     submitRateLimit,
     asyncHandler(async (req, res) => {
+    const authUser = res.locals.authUser as AuthenticatedUser;
     const body = req.body as Partial<CreateIncidentPayload>;
     const {
       title,
@@ -586,6 +612,7 @@ export function createApiApp(customDeps: Partial<ServerDependencies> = {}): expr
       latitude: Number(latitude.toFixed(4)),
       longitude: Number(longitude.toFixed(4)),
       reportedBy,
+      submittedByUid: authUser.uid,
       reportedAt: now,
       updatedAt: now,
       evidenceImageUrl,
@@ -704,11 +731,13 @@ export function createApiApp(customDeps: Partial<ServerDependencies> = {}): expr
 
   app.patch(
     '/api/incidents/:id/review',
+    requireReviewer,
     validateIncidentId,
     validateJsonObjectBody('Invalid review payload.'),
     validateReviewInput,
     reviewRateLimit,
     asyncHandler(async (req, res) => {
+    const authUser = res.locals.authUser as AuthenticatedUser;
     const current = await deps.getIncidentById(req.params.id);
     if (!current) {
       res.status(404).json({ error: 'Incident not found' });
@@ -717,7 +746,11 @@ export function createApiApp(customDeps: Partial<ServerDependencies> = {}): expr
 
     const body = req.body as Partial<UpdateReviewPayload>;
 
-    const reviewerName = sanitizeString(body.reviewerName, 80) || 'Operations Reviewer';
+    const reviewerName =
+      sanitizeString(body.reviewerName, 80) ||
+      authUser.displayName ||
+      authUser.email ||
+      'Operations Reviewer';
     const reviewerNotes = sanitizeString(body.reviewerNotes, 1000);
     const nextSeverity =
       body.severity && VALID_SEVERITIES.includes(body.severity) ? body.severity : current.severity;
@@ -728,6 +761,7 @@ export function createApiApp(customDeps: Partial<ServerDependencies> = {}): expr
       reviewStatus: body.reviewStatus as ReviewStatus,
       severity: nextSeverity,
       reviewerNotes: reviewerNotes || current.reviewerNotes,
+      reviewedByUid: authUser.uid,
       updatedAt: now,
       auditLog: [
         ...current.auditLog,
@@ -758,11 +792,13 @@ export function createApiApp(customDeps: Partial<ServerDependencies> = {}): expr
 
   app.post(
     '/api/incidents/:id/duplicate-review',
+    requireReviewer,
     validateIncidentId,
     validateJsonObjectBody('Invalid duplicate review payload.'),
     validateDuplicateReviewInput,
     duplicateReviewRateLimit,
     asyncHandler(async (req, res) => {
+    const authUser = res.locals.authUser as AuthenticatedUser;
     const {
       decision,
       reviewerName,
@@ -834,6 +870,7 @@ export function createApiApp(customDeps: Partial<ServerDependencies> = {}): expr
             status: 'confirmed_duplicate',
             primaryIncidentId,
             reviewedBy: reviewerName,
+            reviewedByUid: authUser.uid,
             reviewedAt: now,
             ...(reviewNote ? { reviewNote } : {}),
           }
@@ -841,6 +878,7 @@ export function createApiApp(customDeps: Partial<ServerDependencies> = {}): expr
             ...preservedAssessment,
             status: 'not_duplicate',
             reviewedBy: reviewerName,
+            reviewedByUid: authUser.uid,
             reviewedAt: now,
             ...(reviewNote ? { reviewNote } : {}),
           };
@@ -888,6 +926,7 @@ export function createApiApp(customDeps: Partial<ServerDependencies> = {}): expr
 
   app.post(
     '/api/incidents/:id/analyze',
+    requireReviewer,
     validateIncidentId,
     analyzeRateLimit,
     asyncHandler(async (req, res) => {
@@ -933,6 +972,7 @@ export function createApiApp(customDeps: Partial<ServerDependencies> = {}): expr
 
   app.post(
     '/api/copilot/chat',
+    requireAuth,
     validateJsonObjectBody('Invalid Copilot chat payload.'),
     validateCopilotChatInput,
     copilotRateLimit,
@@ -966,6 +1006,7 @@ export function createApiApp(customDeps: Partial<ServerDependencies> = {}): expr
   app.post(
     '/api/reset-demo',
     guardResetDemoProduction,
+    requireReviewer,
     resetDemoRateLimit,
     asyncHandler(async (_req, res) => {
       const result = await deps.resetDemoIncidents();
@@ -976,6 +1017,22 @@ export function createApiApp(customDeps: Partial<ServerDependencies> = {}): expr
   app.use(apiErrorHandler);
 
   return app;
+}
+
+export function mountProductionStaticFrontend(
+  app: express.Express,
+  distDir: string = path.resolve(process.cwd(), 'dist')
+): void {
+  const indexHtmlPath = path.join(distDir, 'index.html');
+  if (!fs.existsSync(indexHtmlPath)) {
+    throw new Error(
+      `Production build missing at ${indexHtmlPath}. Run "npm run build" before starting in production mode.`
+    );
+  }
+  app.use(express.static(distDir));
+  app.get('*', (_req, res) => {
+    res.sendFile(indexHtmlPath);
+  });
 }
 
 async function startServer() {
@@ -989,17 +1046,7 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(process.cwd(), 'dist');
-    const indexHtmlPath = path.join(distDir, 'index.html');
-    if (!fs.existsSync(indexHtmlPath)) {
-      throw new Error(
-        `Production build missing at ${indexHtmlPath}. Run "npm run build" before starting in production mode.`
-      );
-    }
-    app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
-      res.sendFile(indexHtmlPath);
-    });
+    mountProductionStaticFrontend(app);
   }
 
   app.listen(PORT, '0.0.0.0', () => {

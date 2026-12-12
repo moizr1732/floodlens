@@ -55,11 +55,31 @@ function makeIncident(overrides: Partial<Incident> & { id: string }): Incident {
   };
 }
 
+const TEST_AUTH_PROJECT_ID = 'floodlens-ea119';
+const TEST_REVIEWER_AUTH_HEADER = 'Bearer test-reviewer-token';
+
 async function withServer(
   deps: Partial<ServerDependencies>,
   fn: (baseUrl: string) => Promise<void>
 ): Promise<void> {
-  const app = createApiApp(deps);
+  const app = createApiApp({
+    expectedProjectId: TEST_AUTH_PROJECT_ID,
+    verifyIdToken: async (token) => {
+      if (token !== 'test-reviewer-token') {
+        throw new Error('Invalid test token');
+      }
+      return {
+        uid: 'test-reviewer-uid',
+        aud: TEST_AUTH_PROJECT_ID,
+        iss: `https://securetoken.google.com/${TEST_AUTH_PROJECT_ID}`,
+        email: 'reviewer@floodlens.test',
+        email_verified: true,
+        role: 'reviewer',
+        firebase: { sign_in_provider: 'password' },
+      };
+    },
+    ...deps,
+  });
   const server = http.createServer(app);
   await new Promise<void>((resolve) => {
     server.listen(0, '127.0.0.1', () => resolve());
@@ -402,6 +422,7 @@ test('POST /api/incidents/:id/analyze returns sanitized HTTP 429 on quota exhaus
       async (baseUrl) => {
         const res = await fetch(`${baseUrl}/api/incidents/FL-RPT-7001/analyze`, {
           method: 'POST',
+          headers: { Authorization: TEST_REVIEWER_AUTH_HEADER },
         });
         assert.equal(res.status, 429);
         const rawText = await res.text();
@@ -433,6 +454,7 @@ test('POST /api/incidents/:id/analyze returns sanitized HTTP 429 on quota exhaus
       async (baseUrl) => {
         const res = await fetch(`${baseUrl}/api/incidents/FL-RPT-7001/analyze`, {
           method: 'POST',
+          headers: { Authorization: TEST_REVIEWER_AUTH_HEADER },
         });
         assert.equal(res.status, 502);
         const rawText = await res.text();
@@ -470,7 +492,7 @@ test('POST /api/incidents sanitizes raw Gemini analysis errors stored in analysi
       async (baseUrl) => {
         const res = await fetch(`${baseUrl}/api/incidents`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', Authorization: TEST_REVIEWER_AUTH_HEADER },
           body: JSON.stringify({
             title: 'Overflowing culvert on Cedar Street',
             description: 'Water spilling across sidewalk and bike lane.',

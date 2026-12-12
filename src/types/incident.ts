@@ -66,6 +66,7 @@ export interface DuplicateAssessment {
   candidates: DuplicateCandidate[];
   primaryIncidentId?: string;
   reviewedBy?: string;
+  reviewedByUid?: string;
   reviewedAt?: string;
   reviewNote?: string;
   lastCheckedAt: string;
@@ -113,6 +114,7 @@ export interface Incident {
   latitude: number;
   longitude: number;
   reportedBy: string;
+  submittedByUid?: string;
   reportedAt: string;
   updatedAt: string;
   evidenceImageUrl?: string;
@@ -120,6 +122,7 @@ export interface Incident {
   aiAnalysis: GeminiAnalysis | null;
   analysisError?: string | null;
   reviewerNotes?: string;
+  reviewedByUid?: string;
   duplicateAssessment?: DuplicateAssessment;
   auditLog: AuditEntry[];
 }
@@ -176,5 +179,16 @@ export interface CopilotChatResponse {
   incidentCountAnalyzed: number;
   modelUsed: string;
   generatedAt: string;
+}
+
+export type UserRole = 'citizen' | 'reviewer' | 'admin';
+
+export interface AuthenticatedUser {
+  uid: string;
+  email: string | null;
+  emailVerified: boolean;
+  displayName: string | null;
+  role: UserRole;
+  isAnonymous: boolean;
 }
 

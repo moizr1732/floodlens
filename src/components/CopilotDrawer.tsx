@@ -14,6 +14,8 @@ import {
   CornerDownLeft,
   Info,
   Loader2,
+  Lock,
+  LogIn,
   MessageSquareText,
   RefreshCw,
   ShieldAlert,
@@ -67,6 +69,8 @@ interface CopilotDrawerProps {
   geminiConfigured: boolean;
   onSelectIncident: (id: string) => void;
   defaultOpen?: boolean;
+  isAuthenticated?: boolean;
+  onRequireAuth?: () => void;
 }
 
 function formatMessageTime(iso: string): string {
@@ -119,6 +123,8 @@ export function CopilotDrawer({
   geminiConfigured,
   onSelectIncident,
   defaultOpen = false,
+  isAuthenticated = false,
+  onRequireAuth,
 }: CopilotDrawerProps) {
   const [open, setOpen] = useState(defaultOpen);
   const [messages, setMessages] = useState<ChatMessageItem[]>([]);
@@ -181,6 +187,11 @@ export function CopilotDrawer({
 
   const sendQuestion = useCallback(
     async (rawQuestion: string, options?: { isRetry?: boolean }) => {
+      if (!isAuthenticated) {
+        onRequireAuth?.();
+        return;
+      }
+
       const trimmed = rawQuestion.trim();
       if (!trimmed || inFlightRef.current) return;
 
@@ -266,7 +277,7 @@ export function CopilotDrawer({
         setLoading(false);
       }
     },
-    [messages]
+    [isAuthenticated, messages, onRequireAuth]
   );
 
   const handleSubmit = (e: FormEvent) => {
@@ -277,7 +288,7 @@ export function CopilotDrawer({
   const handleTextareaKeyDown = (e: ReactKeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
-      if (inputValue.trim().length > 0 && !loading) {
+      if (isAuthenticated && inputValue.trim().length > 0 && !loading) {
         void sendQuestion(inputValue);
       }
     }
@@ -409,6 +420,33 @@ export function CopilotDrawer({
                 </span>
               </div>
 
+              {!isAuthenticated && (
+                <div
+                  role="status"
+                  className="mx-4 sm:mx-5 mt-3 rounded-lg bg-amber-50 border border-amber-200 px-3.5 py-2.5 flex items-center justify-between gap-2.5 text-xs text-amber-950 shrink-0"
+                >
+                  <div className="flex items-start gap-2 min-w-0">
+                    <Lock className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" aria-hidden="true" />
+                    <p className="leading-relaxed">
+                      Sign in as a citizen or reviewer to ask FloodLens Copilot questions.
+                    </p>
+                  </div>
+                  {onRequireAuth && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOpen(false);
+                        onRequireAuth();
+                      }}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-[#0F2740] hover:bg-[#173A59] text-white text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <LogIn className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Sign In</span>
+                    </button>
+                  )}
+                </div>
+              )}
+
               {!geminiConfigured && (
                 <div
                   role="status"
@@ -456,9 +494,9 @@ export function CopilotDrawer({
                         <button
                           key={question}
                           type="button"
-                          disabled={loading}
+                          disabled={loading || !isAuthenticated}
                           onClick={() => void sendQuestion(question)}
-                          className="w-full text-left px-3 py-2 rounded-lg bg-[#F5F7FA] hover:bg-[#0F9488]/10 border border-slate-200/90 hover:border-[#0F9488]/40 text-xs font-medium text-[#0F2740] transition-colors flex items-center justify-between gap-2 disabled:opacity-50 cursor-pointer"
+                          className="w-full text-left px-3 py-2 rounded-lg bg-[#F5F7FA] hover:bg-[#0F9488]/10 border border-slate-200/90 hover:border-[#0F9488]/40 text-xs font-medium text-[#0F2740] transition-colors flex items-center justify-between gap-2 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
                         >
                           <span className="min-w-0">{question}</span>
                           <ArrowUpRight
@@ -677,13 +715,17 @@ export function CopilotDrawer({
                     value={inputValue}
                     onChange={(e) => setInputValue(e.target.value)}
                     onKeyDown={handleTextareaKeyDown}
-                    disabled={loading}
-                    placeholder="Ask about urgent reports, Field vs. DEMO status, duplicates, or evidence gaps…"
+                    disabled={loading || !isAuthenticated}
+                    placeholder={
+                      isAuthenticated
+                        ? 'Ask about urgent reports, Field vs. DEMO status, duplicates, or evidence gaps…'
+                        : 'Sign in to ask Copilot questions about current incidents…'
+                    }
                     className="w-full resize-none rounded-lg border border-slate-300 bg-[#F5F7FA] focus:bg-white px-3 py-2.5 pr-12 text-xs sm:text-sm text-[#0F2740] placeholder:text-slate-400 focus:border-[#0F9488] focus:outline-none disabled:opacity-60"
                   />
                   <button
                     type="submit"
-                    disabled={loading || inputValue.trim().length === 0}
+                    disabled={loading || !isAuthenticated || inputValue.trim().length === 0}
                     aria-label="Send question to Copilot"
                     className="absolute right-2 bottom-2 inline-flex items-center justify-center w-8 h-8 rounded-lg bg-[#0F9488] hover:bg-[#0D7F75] disabled:bg-slate-300 text-white transition-colors cursor-pointer disabled:cursor-not-allowed"
                   >

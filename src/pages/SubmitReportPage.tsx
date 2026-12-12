@@ -7,6 +7,8 @@ import {
   ImagePlus,
   Info,
   Loader2,
+  Lock,
+  LogIn,
   MapPin,
   RefreshCw,
   ShieldAlert,
@@ -23,6 +25,8 @@ interface SubmitReportPageProps {
   geminiConfigured: boolean;
   onSubmitReport: (payload: CreateIncidentPayload) => Promise<void>;
   onCancel: () => void;
+  isAuthenticated?: boolean;
+  onRequireAuth?: () => void;
 }
 
 const SECTOR_PRESETS: Array<{ label: string; sector: string; lat: number; lon: number }> = [
@@ -55,6 +59,8 @@ export function SubmitReportPage({
   geminiConfigured,
   onSubmitReport,
   onCancel,
+  isAuthenticated = false,
+  onRequireAuth,
 }: SubmitReportPageProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const submitLockRef = useRef(false);
@@ -156,6 +162,12 @@ export function SubmitReportPage({
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (submitLockRef.current || submitting || optimizingImage) return;
+
+    if (!isAuthenticated) {
+      setSubmitError('Please sign in to submit a field incident report.');
+      onRequireAuth?.();
+      return;
+    }
 
     setSubmitError(null);
     setSubmitSuccess(null);
@@ -261,6 +273,33 @@ export function SubmitReportPage({
           </li>
         </ol>
       </div>
+
+      {/* Sign-In Required Notice for Unauthenticated Visitors */}
+      {!isAuthenticated && (
+        <div
+          role="status"
+          className="bg-amber-50 border border-amber-200 rounded-xl px-4 sm:px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs sm:text-sm text-amber-950"
+        >
+          <div className="flex items-start gap-2.5 min-w-0">
+            <Lock className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" aria-hidden="true" />
+            <p className="leading-relaxed">
+              <strong className="font-semibold">Sign in required to submit reports.</strong>{' '}
+              Signed-in citizens, reviewers, and admins can submit field incident reports for human
+              triage.
+            </p>
+          </div>
+          {onRequireAuth && (
+            <button
+              type="button"
+              onClick={onRequireAuth}
+              className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#0F2740] hover:bg-[#173A59] text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <LogIn className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Sign In</span>
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Main Structured Intake Form */}
       <form
@@ -742,16 +781,18 @@ export function SubmitReportPage({
               </button>
               <button
                 type="submit"
-                disabled={submitting || optimizingImage}
-                className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg bg-[#0F9488] hover:bg-[#0D7F75] disabled:opacity-60 text-white text-sm font-semibold transition-colors cursor-pointer whitespace-nowrap"
+                disabled={!isAuthenticated || submitting || optimizingImage}
+                className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg bg-[#0F9488] hover:bg-[#0D7F75] disabled:opacity-60 text-white text-sm font-semibold transition-colors cursor-pointer disabled:cursor-not-allowed whitespace-nowrap"
               >
                 {submitting && <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />}
                 <span>
-                  {submitting
-                    ? 'Submitting Report...'
-                    : optimizingImage
-                      ? 'Optimizing Photo...'
-                      : 'Submit Incident Report'}
+                  {!isAuthenticated
+                    ? 'Sign In Required to Submit'
+                    : submitting
+                      ? 'Submitting Report...'
+                      : optimizingImage
+                        ? 'Optimizing Photo...'
+                        : 'Submit Incident Report'}
                 </span>
               </button>
             </div>
