@@ -1,0 +1,1272 @@
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import test from 'node:test';
+import { createApiApp, type ServerDependencies } from '../server.ts';
+import { refineDuplicateAssessmentWithGemini } from './geminiService.ts';
+import { MAX_FIRESTORE_SERIALIZED_BYTES, MAX_SERVER_IMAGE_BYTES } from './imageValidation.ts';
+import {
+  FirestoreDocumentSizeError,
+  getSerializedDocBytes,
+  prepareFirestoreDoc,
+  saveNewIncident,
+  updateIncidentRecord,
+} from './incidentRepository.ts';
+import type { Incident } from '../src/types/incident.ts';
+
+function makeFakeJpegDataUrl(decodedBytes = 2048): string {
+  const buf = Buffer.alloc(Math.max(12, decodedBytes), 0x2a);
+  buf[0] = 0xff;
+  buf[1] = 0xd8;
+  buf[2] = 0xff;
+  buf[3] = 0xe0;
+  return `data:image/jpeg;base64,${buf.toString('base64')}`;
+}
+
+function deepClone<T>(val: T): T {
+  return JSON.parse(JSON.stringify(val)) as T;
+}
+
+function makeSeedIncidents(nowMs: number): Incident[] {
+  const minsAgo = (mins: number) => new Date(nowMs - mins * 60_000).toISOString();
+  return [
+    {
+      id: 'FL-ACTIVE-101',
+      title: 'Submerged lower lanes at Riverbend Underpass',
+      description:
+        'Standing murky water covering both westbound lanes beneath the concrete rail overpass near orange traffic cones.',
+      category: 'Road Flooding',
+      severity: 'critical',
+      reviewStatus: 'in_review',
+      isDemo: false,
+      locationName: 'Riverbend Rail Underpass Zone A4',
+      sector: 'North Basin',
+      latitude: 45.5234,
+      longitude: -122.6762,
+      reportedBy: 'Field Unit 1',
+      reportedAt: minsAgo(25),
+      updatedAt: minsAgo(25),
+      evidenceImageUrl: makeFakeJpegDataUrl(2048),
+      evidenceCaption: 'Westbound underpass lanes',
+      aiAnalysis: null,
+      auditLog: [
+        {
+          id: 'aud-seed-1',
+          timestamp: minsAgo(25),
+          actor: 'Field Unit 1',
+          action: 'Submitted field incident report',
+        },
+      ],
+    },
+    {
+      id: 'FL-DISMISSED-102',
+      title: 'Dismissed Riverbend Underpass false report',
+      description: 'Standing murky water covering westbound lanes at Riverbend Rail Underpass.',
+      category: 'Road Flooding',
+      severity: 'low',
+      reviewStatus: 'dismissed',
+      isDemo: false,
+      locationName: 'Riverbend Rail Underpass Zone A4',
+      sector: 'North Basin',
+      latitude: 45.5234,
+      longitude: -122.6762,
+      reportedBy: 'Anonymous',
+      reportedAt: minsAgo(15),
+      updatedAt: minsAgo(10),
+      aiAnalysis: null,
+      auditLog: [
+        {
+          id: 'aud-seed-2',
+          timestamp: minsAgo(15),
+          actor: 'Anonymous',
+          action: 'Submitted field incident report',
+        },
+      ],
+    },
+    {
+      id: 'FL-CONFIRMED-DUP-103',
+      title: 'Already confirmed duplicate Riverbend Underpass report',
+      description: 'Westbound lanes submerged under Riverbend rail overpass near orange cones.',
+      category: 'Road Flooding',
+      severity: 'high',
+      reviewStatus: 'in_review',
+      isDemo: false,
+      locationName: 'Riverbend Rail Underpass',
+      sector: 'North Basin',
+      latitude: 45.5235,
+      longitude: -122.6761,
+      reportedBy: 'Citizen B',
+      reportedAt: minsAgo(18),
+      updatedAt: minsAgo(12),
+      aiAnalysis: null,
+      duplicateAssessment: {
+        status: 'confirmed_duplicate',
+        primaryIncidentId: 'FL-ACTIVE-101',
+        reviewedBy: 'Lead Reviewer',
+        reviewedAt: minsAgo(12),
+        reviewNote: 'Same scene as FL-ACTIVE-101',
+        candidates: [],
+        lastCheckedAt: minsAgo(18),
+      },
+      auditLog: [
+        {
+          id: 'aud-seed-3',
+          timestamp: minsAgo(18),
+          actor: 'Citizen B',
+          action: 'Submitted field incident report',
+        },
+      ],
+    },
+    {
+      id: 'FL-HUMAN-NOTDUP-104',
+      title: 'Wave overtopping along South Breakwater seawall',
+      description: 'High-tide coastal surge splashing over concrete seawall along Harborfront.',
+      category: 'Coastal Surge',
+      severity: 'high',
+      reviewStatus: 'unverified',
+      isDemo: false,
+      locationName: 'South Breakwater Esplanade',
+      sector: 'Harborfront',
+      latitude: 45.5091,
+      longitude: -122.6594,
+      reportedBy: 'Harbor Patrol',
+      reportedAt: minsAgo(40),
+      updatedAt: minsAgo(30),
+      aiAnalysis: null,
+      duplicateAssessment: {
+        status: 'not_duplicate',
+        reviewedBy: 'Lead Reviewer',
+        reviewedAt: minsAgo(30),
+        reviewNote: 'Confirmed independent coastal impact',
+        candidates: [],
+        lastCheckedAt: minsAgo(40),
+      },
+      auditLog: [
+        {
+          id: 'aud-seed-4',
+          timestamp: minsAgo(40),
+          actor: 'Harbor Patrol',
+          action: 'Submitted field incident report',
+        },
+      ],
+    },
+  ];
+}
+
+async function withTestServer(
+  seed: Incident[],
+  overrides: Partial<ServerDependencies>,
+  run: (baseUrl: string, store: Incident[]) => Promise<void>
+) {
+  const store = deepClone(seed);
+  const app = createApiApp({
+    listIncidents: async () => ({
+      incidents: deepClone(store),
+      source: 'json_fallback',
+    }),
+    getIncidentById: async (id) => {
+      const found = store.find((inc) => inc.id === id);
+      return found ? deepClone(found) : null;
+    },
+    saveNewIncident: async (incident) => {
+      const cloned = deepClone(incident);
+      store.unshift(cloned);
+      return { incident: deepClone(cloned), persistedTo: 'json_fallback' };
+    },
+    updateIncidentRecord: async (incident) => {
+      const cloned = deepClone(incident);
+      const idx = store.findIndex((i) => i.id === cloned.id);
+      if (idx >= 0) store[idx] = cloned;
+      else store.unshift(cloned);
+      return { incident: deepClone(cloned), persistedTo: 'json_fallback' };
+    },
+    isGeminiConfigured: () => true,
+    testFirestoreReadConnection: async () => ({
+      connected: false,
+      projectId: 'test-project',
+      docCountSample: 0,
+      error: 'Mocked in integration test',
+    }),
+    ...overrides,
+  });
+
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  if (!address || typeof address === 'string') {
+    throw new Error('Failed to bind ephemeral integration test server');
+  }
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+
+  try {
+    await run(baseUrl, store);
+  } finally {
+    await new Promise<void>((resolve, reject) =>
+      server.close((err) => (err ? reject(err) : resolve()))
+    );
+  }
+}
+
+test('POST /api/incidents with no duplicate candidates persists status none without Gemini calls', async () => {
+  const nowMs = Date.now();
+  const seed = makeSeedIncidents(nowMs);
+  let geminiRefineCalls = 0;
+
+  await withTestServer(
+    seed,
+    {
+      refineDuplicateAssessmentWithGemini: async (...args) => {
+        geminiRefineCalls += 1;
+        return refineDuplicateAssessmentWithGemini(...args);
+      },
+    },
+    async (baseUrl, store) => {
+      const res = await fetch(`${baseUrl}/api/incidents`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: 'Fallen utility pole blocking Cedar Mill substation gate',
+          description: 'Downed power conduit beside transformer fence on Cedar Mill Hill.',
+          category: 'Infrastructure Risk',
+          severity: 'high',
+          locationName: 'Cedar Mill Substation',
+          sector: 'East Residential',
+          latitude: 45.539,
+          longitude: -122.643,
+          reportedBy: 'Grid Ops',
+          runAiAnalysis: false,
+        }),
+      });
+
+      assert.equal(res.status, 201);
+      const data = (await res.json()) as { incident: Incident };
+      assert.equal(geminiRefineCalls, 0);
+      assert.equal(data.incident.duplicateAssessment?.status, 'none');
+      assert.deepEqual(data.incident.duplicateAssessment?.candidates, []);
+      assert.equal(data.incident.duplicateAssessment?.aiComparisonStatus, 'not_needed');
+      assert.equal(store.length, seed.length + 1);
+    }
+  );
+});
+
+test('POST /api/incidents flags eligible possible duplicates, excludes dismissed/confirmed_duplicate, keeps candidates image-free, and returns via GET without extra Gemini calls', async () => {
+  const nowMs = Date.now();
+  const seed = makeSeedIncidents(nowMs);
+  const initialSnapshot = deepClone(seed);
+  let geminiCalls = 0;
+  let passedEligibleIds: string[] = [];
+
+  await withTestServer(
+    seed,
+    {
+      refineDuplicateAssessmentWithGemini: async (target, existing, det) => {
+        passedEligibleIds = existing.map((e) => e.id);
+        return refineDuplicateAssessmentWithGemini(target, existing, det, {
+          generateContent: async (params) => {
+            geminiCalls += 1;
+            const inlineCount = params.contents.parts.filter((p) => 'inlineData' in p).length;
+            assert.equal(inlineCount, 2);
+            return {
+              text: JSON.stringify({
+                relationship: 'likely_same_incident',
+                confidence: 'high',
+                explanation:
+                  'Both reports and photos depict submerged westbound lanes at Riverbend rail underpass.',
+                matchingCues: ['Riverbend rail underpass westbound lanes', 'Visual scene match'],
+                differingCues: [],
+                evidenceCompared: true,
+              }),
+            };
+          },
+        });
+      },
+    },
+    async (baseUrl, store) => {
+      const postRes = await fetch(`${baseUrl}/api/incidents`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: 'Westbound lanes submerged at Riverbend Rail Underpass',
+          description:
+            'Murky standing water covering westbound lanes under the concrete rail overpass near orange cones.',
+          category: 'Road Flooding',
+          severity: 'critical',
+          locationName: 'Riverbend Rail Underpass',
+          sector: 'North Basin',
+          latitude: 45.5236,
+          longitude: -122.676,
+          reportedBy: 'Citizen Reporter',
+          evidenceImageDataUrl: makeFakeJpegDataUrl(2048),
+          runAiAnalysis: false,
+        }),
+      });
+
+      assert.equal(postRes.status, 201);
+      const postData = (await postRes.json()) as { incident: Incident };
+      const created = postData.incident;
+
+      assert.equal(geminiCalls, 1);
+      // Dismissed and confirmed_duplicate records must be excluded from active detection
+      assert.equal(passedEligibleIds.includes('FL-ACTIVE-101'), true);
+      assert.equal(passedEligibleIds.includes('FL-DISMISSED-102'), false);
+      assert.equal(passedEligibleIds.includes('FL-CONFIRMED-DUP-103'), false);
+
+      assert.equal(created.duplicateAssessment?.status, 'possible_duplicate');
+      assert.equal(created.duplicateAssessment?.aiComparisonStatus, 'completed');
+      assert.equal(created.duplicateAssessment?.candidates.length, 1);
+
+      const cand = created.duplicateAssessment!.candidates[0];
+      assert.equal(cand.candidateIncidentId, 'FL-ACTIVE-101');
+      assert.equal(cand.source, 'deterministic_plus_gemini');
+      assert.equal(cand.evidenceCompared, true);
+      assert.equal('evidenceImageUrl' in cand, false);
+      assert.equal(JSON.stringify(cand).includes('data:image/'), false);
+
+      // GET /api/incidents and GET /api/incidents/:id return persisted assessment without extra Gemini calls
+      const getAllRes = await fetch(`${baseUrl}/api/incidents`);
+      assert.equal(getAllRes.status, 200);
+      const getAllData = (await getAllRes.json()) as { incidents: Incident[] };
+      const fetchedFromList = getAllData.incidents.find((i) => i.id === created.id);
+      assert.deepEqual(fetchedFromList?.duplicateAssessment, created.duplicateAssessment);
+
+      const getOneRes = await fetch(`${baseUrl}/api/incidents/${created.id}`);
+      assert.equal(getOneRes.status, 200);
+      const getOneData = (await getOneRes.json()) as { incident: Incident };
+      assert.deepEqual(getOneData.incident.duplicateAssessment, created.duplicateAssessment);
+
+      assert.equal(geminiCalls, 1);
+
+      // Existing records (evidence, coordinates, descriptions, auditLog, human duplicate decisions) remain completely unchanged
+      for (const original of initialSnapshot) {
+        const currentInStore = store.find((i) => i.id === original.id);
+        assert.deepEqual(currentInStore, original);
+      }
+      assert.equal(store.length, seed.length + 1);
+    }
+  );
+});
+
+test('POST /api/incidents without coordinates treats location as unknown (null) for duplicate scoring', async () => {
+  const nowMs = Date.now();
+  const seed = makeSeedIncidents(nowMs);
+
+  await withTestServer(
+    seed,
+    {
+      refineDuplicateAssessmentWithGemini: async (target, existing, det) =>
+        refineDuplicateAssessmentWithGemini(target, existing, det, {
+          generateContent: async () => ({
+            text: JSON.stringify({
+              relationship: 'likely_same_incident',
+              confidence: 'moderate',
+              explanation: 'Text matches Riverbend rail underpass; coordinates unavailable.',
+              matchingCues: ['Riverbend rail underpass'],
+              differingCues: ['Coordinates missing on incoming report'],
+              evidenceCompared: false,
+            }),
+          }),
+        }),
+    },
+    async (baseUrl) => {
+      const res = await fetch(`${baseUrl}/api/incidents`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: 'Riverbend Underpass westbound lanes submerged near rail overpass',
+          description:
+            'Standing murky water covering westbound lanes at Riverbend Rail Underpass near orange traffic cones.',
+          category: 'Road Flooding',
+          severity: 'high',
+          locationName: 'Riverbend Rail Underpass',
+          sector: 'North Basin',
+          reportedBy: 'Phone Caller',
+          runAiAnalysis: false,
+        }),
+      });
+
+      assert.equal(res.status, 201);
+      const data = (await res.json()) as { incident: Incident };
+      assert.equal(data.incident.duplicateAssessment?.status, 'possible_duplicate');
+      assert.equal(data.incident.duplicateAssessment?.candidates[0].distanceMeters, null);
+    }
+  );
+});
+
+test('POST /api/incidents succeeds with deterministic fallback when Gemini is unavailable or times out', async () => {
+  const nowMs = Date.now();
+  const seed = makeSeedIncidents(nowMs);
+
+  await withTestServer(
+    seed,
+    {
+      refineDuplicateAssessmentWithGemini: async (target, existing, det) =>
+        refineDuplicateAssessmentWithGemini(target, existing, det, {
+          timeoutMs: 20,
+          generateContent: async () =>
+            new Promise(() => {
+              // Simulate hanging Gemini request hitting timeout
+            }),
+        }),
+    },
+    async (baseUrl) => {
+      const res = await fetch(`${baseUrl}/api/incidents`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: 'Submerged lower lanes at Riverbend Underpass',
+          description:
+            'Murky standing water covering westbound lanes under concrete rail overpass near orange cones.',
+          category: 'Road Flooding',
+          severity: 'critical',
+          locationName: 'Riverbend Rail Underpass',
+          sector: 'North Basin',
+          latitude: 45.5235,
+          longitude: -122.6761,
+          reportedBy: 'Field Unit 2',
+          runAiAnalysis: false,
+        }),
+      });
+
+      assert.equal(res.status, 201);
+      const data = (await res.json()) as { incident: Incident };
+      const assessment = data.incident.duplicateAssessment;
+      assert.equal(assessment?.status, 'possible_duplicate');
+      assert.equal(assessment?.aiComparisonStatus, 'unavailable');
+      assert.ok(assessment?.aiComparisonNote?.toLowerCase().includes('timed out'));
+      assert.equal(assessment?.candidates.length, 1);
+      assert.equal(assessment?.candidates[0].source, 'deterministic_only');
+      assert.equal(assessment?.candidates[0].evidenceCompared, false);
+    }
+  );
+});
+
+test('POST /api/incidents still saves report safely when deterministic detection throws', async () => {
+  const nowMs = Date.now();
+  const seed = makeSeedIncidents(nowMs);
+
+  await withTestServer(
+    seed,
+    {
+      detectDeterministicDuplicates: () => {
+        throw new Error('Simulated deterministic engine error');
+      },
+    },
+    async (baseUrl, store) => {
+      const res = await fetch(`${baseUrl}/api/incidents`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: 'Bridge culvert rising fast',
+          description: 'Water rising toward bridge deck railings.',
+          category: 'River Overflow',
+          severity: 'high',
+          locationName: 'North Bridge',
+          sector: 'North Basin',
+          latitude: 45.528,
+          longitude: -122.671,
+          reportedBy: 'Sensor Alert',
+          runAiAnalysis: false,
+        }),
+      });
+
+      assert.equal(res.status, 201);
+      const data = (await res.json()) as { incident: Incident };
+      assert.equal(data.incident.duplicateAssessment?.status, 'none');
+      assert.deepEqual(data.incident.duplicateAssessment?.candidates, []);
+      assert.equal(data.incident.duplicateAssessment?.aiComparisonStatus, 'unavailable');
+      assert.ok(
+        data.incident.duplicateAssessment?.aiComparisonNote?.includes(
+          'Simulated deterministic engine error'
+        )
+      );
+      assert.equal(store.length, seed.length + 1);
+    }
+  );
+});
+
+test('human-reviewed duplicate decisions are preserved across status reviews and new submissions', async () => {
+  const nowMs = Date.now();
+  const seed = makeSeedIncidents(nowMs);
+
+  await withTestServer(
+    seed,
+    {
+      refineDuplicateAssessmentWithGemini: async (target, existing, det) =>
+        refineDuplicateAssessmentWithGemini(target, existing, det, {
+          generateContent: async () => ({
+            text: JSON.stringify({
+              relationship: 'likely_same_incident',
+              confidence: 'high',
+              explanation: 'Matches Harborfront seawall event.',
+              matchingCues: ['South Breakwater seawall'],
+              differingCues: [],
+              evidenceCompared: false,
+            }),
+          }),
+        }),
+    },
+    async (baseUrl, store) => {
+      // 1. Update verification review status on FL-HUMAN-NOTDUP-104
+      const reviewRes = await fetch(`${baseUrl}/api/incidents/FL-HUMAN-NOTDUP-104/review`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          reviewStatus: 'verified',
+          reviewerName: 'Ops Commander',
+          reviewerNotes: 'Verified seawall wave overtopping',
+        }),
+      });
+      assert.equal(reviewRes.status, 200);
+      const reviewed = ((await reviewRes.json()) as { incident: Incident }).incident;
+      assert.equal(reviewed.reviewStatus, 'verified');
+      assert.equal(reviewed.duplicateAssessment?.status, 'not_duplicate');
+      assert.equal(reviewed.duplicateAssessment?.reviewedBy, 'Lead Reviewer');
+
+      // 2. Submit another incident matching FL-HUMAN-NOTDUP-104
+      const postRes = await fetch(`${baseUrl}/api/incidents`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: 'Wave overtopping along South Breakwater seawall esplanade',
+          description: 'High-tide coastal surge splashing over concrete seawall along Harborfront.',
+          category: 'Coastal Surge',
+          severity: 'high',
+          locationName: 'South Breakwater Esplanade',
+          sector: 'Harborfront',
+          latitude: 45.5092,
+          longitude: -122.6593,
+          reportedBy: 'Harbor Observer',
+          runAiAnalysis: false,
+        }),
+      });
+      assert.equal(postRes.status, 201);
+      const created = ((await postRes.json()) as { incident: Incident }).incident;
+      assert.equal(created.duplicateAssessment?.status, 'possible_duplicate');
+
+      // Confirm human decisions on existing incidents remain completely untouched
+      const confirmedDup = store.find((i) => i.id === 'FL-CONFIRMED-DUP-103');
+      const notDup = store.find((i) => i.id === 'FL-HUMAN-NOTDUP-104');
+      assert.equal(confirmedDup?.duplicateAssessment?.status, 'confirmed_duplicate');
+      assert.equal(confirmedDup?.duplicateAssessment?.primaryIncidentId, 'FL-ACTIVE-101');
+      assert.equal(notDup?.duplicateAssessment?.status, 'not_duplicate');
+      assert.equal(notDup?.reviewStatus, 'verified');
+    }
+  );
+});
+
+test('POST /api/incidents rejects incident passing initial validation when enrichment pushes final document over MAX_FIRESTORE_SERIALIZED_BYTES', async () => {
+  const nowMs = Date.now();
+  const seed = makeSeedIncidents(nowMs);
+  let saveCalled = false;
+  const nearLimitJpeg = makeFakeJpegDataUrl(440 * 1024); // ~601 KB base64; passes 450 KB image & 920 KB initial checks
+
+  await withTestServer(
+    seed,
+    {
+      analyzeIncidentWithGemini: async () => ({
+        summary: 'A'.repeat(180_000),
+        observedHazards: ['Submerged westbound lanes'],
+        estimatedWaterDepth: 'Knee-deep (~40 cm)',
+        suggestedSeverity: 'critical',
+        confidenceLevel: 'high',
+        uncertaintyFactors: ['Night glare on water surface'],
+        recommendedVerificationSteps: ['Confirm pump telemetry'],
+        modelUsed: 'gemini-mock',
+        analyzedAt: new Date(nowMs).toISOString(),
+      }),
+      refineDuplicateAssessmentWithGemini: async (target, existing, det) =>
+        refineDuplicateAssessmentWithGemini(target, existing, det, {
+          generateContent: async () => ({
+            text: JSON.stringify({
+              relationship: 'likely_same_incident',
+              confidence: 'high',
+              explanation: 'B'.repeat(180_000),
+              matchingCues: ['Riverbend rail underpass'],
+              differingCues: [],
+              evidenceCompared: true,
+            }),
+          }),
+        }),
+      saveNewIncident: async (incident) => {
+        saveCalled = true;
+        return { incident, persistedTo: 'json_fallback' };
+      },
+    },
+    async (baseUrl, store) => {
+      const res = await fetch(`${baseUrl}/api/incidents`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: 'Westbound lanes submerged at Riverbend Rail Underpass',
+          description:
+            'Standing murky water covering westbound lanes under the concrete rail overpass near orange cones.',
+          category: 'Road Flooding',
+          severity: 'critical',
+          locationName: 'Riverbend Rail Underpass',
+          sector: 'North Basin',
+          latitude: 45.5236,
+          longitude: -122.676,
+          reportedBy: 'Citizen Reporter',
+          evidenceImageDataUrl: nearLimitJpeg,
+          runAiAnalysis: true,
+        }),
+      });
+
+      assert.equal(res.status, 400);
+      const body = (await res.json()) as { error: string };
+      assert.ok(body.error.includes('920 KB'));
+      assert.ok(body.error.toLowerCase().includes('enriched'));
+      assert.equal(saveCalled, false);
+      assert.equal(store.length, seed.length);
+    }
+  );
+});
+
+test('prepareFirestoreDoc and saveNewIncident reject oversized final documents without silently stripping evidenceImageUrl', async () => {
+  const nowMs = Date.now();
+  const seed = makeSeedIncidents(nowMs);
+  const largeJpeg = makeFakeJpegDataUrl(440 * 1024);
+
+  const oversizedIncident: Incident = {
+    ...seed[0],
+    id: 'FL-OVERSIZED-999',
+    evidenceImageUrl: largeJpeg,
+    aiAnalysis: {
+      summary: 'X'.repeat(350_000),
+      observedHazards: ['Deep standing water'],
+      estimatedWaterDepth: 'Waist-deep',
+      suggestedSeverity: 'critical',
+      confidenceLevel: 'high',
+      uncertaintyFactors: [],
+      recommendedVerificationSteps: [],
+      modelUsed: 'gemini-mock',
+      analyzedAt: new Date(nowMs).toISOString(),
+    },
+  };
+
+  assert.ok(getSerializedDocBytes(oversizedIncident) > MAX_FIRESTORE_SERIALIZED_BYTES);
+
+  // Must throw instead of returning a copy with evidenceImageUrl omitted
+  assert.throws(
+    () => prepareFirestoreDoc(oversizedIncident),
+    (err) => err instanceof FirestoreDocumentSizeError && err.statusCode === 400
+  );
+
+  // saveNewIncident must also reject before touching local JSON fallback or Firestore
+  await assert.rejects(
+    () => saveNewIncident(oversizedIncident),
+    (err) => err instanceof FirestoreDocumentSizeError && err.statusCode === 400
+  );
+
+  // Verify existing 450 KB image upload limit still rejects oversized uploads with HTTP 400
+  let saveCalled = false;
+  await withTestServer(
+    seed,
+    {
+      saveNewIncident: async (incident) => {
+        saveCalled = true;
+        return { incident, persistedTo: 'json_fallback' };
+      },
+    },
+    async (baseUrl) => {
+      const res = await fetch(`${baseUrl}/api/incidents`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: 'Oversized photo upload check',
+          description: 'Testing Phase 3A 450 KB decoded upload ceiling.',
+          category: 'Road Flooding',
+          severity: 'medium',
+          locationName: 'Riverbend Rail Underpass',
+          sector: 'North Basin',
+          latitude: 45.5234,
+          longitude: -122.6762,
+          reportedBy: 'Field Unit 3',
+          evidenceImageDataUrl: makeFakeJpegDataUrl(MAX_SERVER_IMAGE_BYTES + 1024),
+          runAiAnalysis: false,
+        }),
+      });
+
+      assert.equal(res.status, 400);
+      assert.equal(saveCalled, false);
+    }
+  );
+});
+
+test('POST /api/incidents persists normal enriched incident with evidenceImageUrl, aiAnalysis, and duplicateAssessment intact', async () => {
+  const nowMs = Date.now();
+  const seed = makeSeedIncidents(nowMs);
+  const validJpeg = makeFakeJpegDataUrl(4096);
+
+  await withTestServer(
+    seed,
+    {
+      analyzeIncidentWithGemini: async () => ({
+        summary: 'Standing water observed across westbound underpass lanes.',
+        observedHazards: ['Roadway submergence', 'Reduced traction'],
+        estimatedWaterDepth: 'Knee-deep (~35 cm)',
+        suggestedSeverity: 'critical',
+        confidenceLevel: 'high',
+        uncertaintyFactors: ['Glare on water surface'],
+        recommendedVerificationSteps: ['Deploy barricade'],
+        modelUsed: 'gemini-mock',
+        analyzedAt: new Date(nowMs).toISOString(),
+      }),
+      refineDuplicateAssessmentWithGemini: async (target, existing, det) =>
+        refineDuplicateAssessmentWithGemini(target, existing, det, {
+          generateContent: async () => ({
+            text: JSON.stringify({
+              relationship: 'likely_same_incident',
+              confidence: 'high',
+              explanation: 'Matches Riverbend underpass westbound flooding with dual visual cues.',
+              matchingCues: ['Riverbend Rail Underpass', 'Westbound submerged lanes'],
+              differingCues: [],
+              evidenceCompared: true,
+            }),
+          }),
+        }),
+    },
+    async (baseUrl, store) => {
+      const res = await fetch(`${baseUrl}/api/incidents`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: 'Westbound lanes submerged at Riverbend Rail Underpass',
+          description:
+            'Standing murky water covering westbound lanes beneath the concrete rail overpass near orange cones.',
+          category: 'Road Flooding',
+          severity: 'critical',
+          locationName: 'Riverbend Rail Underpass',
+          sector: 'North Basin',
+          latitude: 45.5236,
+          longitude: -122.676,
+          reportedBy: 'Field Observer 9',
+          evidenceImageDataUrl: validJpeg,
+          runAiAnalysis: true,
+        }),
+      });
+
+      assert.equal(res.status, 201);
+      const body = (await res.json()) as { incident: Incident };
+      const created = body.incident;
+
+      assert.ok(getSerializedDocBytes(created) <= MAX_FIRESTORE_SERIALIZED_BYTES);
+      assert.equal(created.evidenceImageUrl, validJpeg);
+      assert.equal(created.aiAnalysis?.summary, 'Standing water observed across westbound underpass lanes.');
+      assert.equal(created.duplicateAssessment?.status, 'possible_duplicate');
+      assert.equal(created.duplicateAssessment?.aiComparisonStatus, 'completed');
+      assert.equal(created.duplicateAssessment?.candidates[0].evidenceCompared, true);
+
+      const prepared = prepareFirestoreDoc(created);
+      assert.equal(prepared.evidenceImageUrl, validJpeg);
+      assert.equal(store.length, seed.length + 1);
+      assert.equal(store[0].evidenceImageUrl, validJpeg);
+    }
+  );
+});
+
+function makePendingPossibleDuplicate(nowMs: number, overrides: Partial<Incident> = {}): Incident {
+  const minsAgo = (mins: number) => new Date(nowMs - mins * 60_000).toISOString();
+  return {
+    id: 'FL-PENDING-201',
+    title: 'Westbound lanes flooded at Riverbend Rail Underpass',
+    description:
+      'Standing water across westbound lanes near orange cones beneath Riverbend overpass.',
+    category: 'Road Flooding',
+    severity: 'high',
+    reviewStatus: 'in_review',
+    isDemo: false,
+    locationName: 'Riverbend Rail Underpass',
+    sector: 'North Basin',
+    latitude: 45.5236,
+    longitude: -122.676,
+    reportedBy: 'Citizen Observer',
+    reportedAt: minsAgo(10),
+    updatedAt: minsAgo(10),
+    evidenceImageUrl: makeFakeJpegDataUrl(2048),
+    evidenceCaption: 'Underpass flooding photo',
+    aiAnalysis: null,
+    reviewerNotes: 'Initial triage note to preserve',
+    duplicateAssessment: {
+      status: 'possible_duplicate',
+      lastCheckedAt: minsAgo(10),
+      aiComparisonStatus: 'completed',
+      aiComparisonNote: 'Compared top 1 candidate with dual imagery.',
+      candidates: [
+        {
+          candidateIncidentId: 'FL-ACTIVE-101',
+          candidateTitle: 'Submerged lower lanes at Riverbend Underpass',
+          candidateCategory: 'Road Flooding',
+          candidateSeverity: 'critical',
+          candidateReviewStatus: 'in_review',
+          candidateReportedAt: minsAgo(25),
+          candidateLocationName: 'Riverbend Rail Underpass Zone A4',
+          relationship: 'likely_same_incident',
+          confidence: 'high',
+          matchScore: 92,
+          distanceMeters: 28,
+          timeDeltaMinutes: 15,
+          source: 'deterministic_plus_gemini',
+          explanation: 'Both reports describe submerged westbound lanes at Riverbend underpass.',
+          matchingCues: ['Riverbend Rail Underpass', 'Westbound submerged lanes'],
+          differingCues: [],
+          evidenceCompared: true,
+        },
+      ],
+    },
+    auditLog: [
+      {
+        id: 'aud-pending-1',
+        timestamp: minsAgo(10),
+        actor: 'Citizen Observer',
+        action: 'Submitted field incident report',
+      },
+      {
+        id: 'aud-pending-2',
+        timestamp: minsAgo(8),
+        actor: 'Triage Duty',
+        action: 'Verification status changed to in_review',
+      },
+    ],
+    ...overrides,
+  };
+}
+
+test('POST /api/incidents/:id/duplicate-review confirms duplicate, appends audit trail, preserves primary and metadata, and blocks overwrites', async () => {
+  const nowMs = Date.now();
+  const pending = makePendingPossibleDuplicate(nowMs);
+  const seed = [...makeSeedIncidents(nowMs), pending];
+  const primarySnapshot = deepClone(seed.find((i) => i.id === 'FL-ACTIVE-101'));
+  let geminiAnalyzeCalls = 0;
+  let geminiPairwiseCalls = 0;
+
+  await withTestServer(
+    seed,
+    {
+      analyzeIncidentWithGemini: async () => {
+        geminiAnalyzeCalls += 1;
+        throw new Error('Gemini must not be invoked during duplicate review');
+      },
+      refineDuplicateAssessmentWithGemini: async () => {
+        geminiPairwiseCalls += 1;
+        throw new Error('Gemini must not be invoked during duplicate review');
+      },
+    },
+    async (baseUrl, store) => {
+      const res = await fetch(`${baseUrl}/api/incidents/FL-PENDING-201/duplicate-review`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          decision: 'confirmed_duplicate',
+          primaryIncidentId: 'FL-ACTIVE-101',
+          reviewerName: 'Lead Ops Reviewer',
+          reviewNote: 'Confirmed same underpass flooding event from matching photos.',
+        }),
+      });
+
+      assert.equal(res.status, 200);
+      const data = (await res.json()) as { incident: Incident };
+      const updated = data.incident;
+
+      assert.equal(geminiAnalyzeCalls, 0);
+      assert.equal(geminiPairwiseCalls, 0);
+
+      // Decision persisted cleanly
+      assert.equal(updated.duplicateAssessment?.status, 'confirmed_duplicate');
+      assert.equal(updated.duplicateAssessment?.primaryIncidentId, 'FL-ACTIVE-101');
+      assert.equal(updated.duplicateAssessment?.reviewedBy, 'Lead Ops Reviewer');
+      assert.ok(updated.duplicateAssessment?.reviewedAt);
+      assert.equal(
+        updated.duplicateAssessment?.reviewNote,
+        'Confirmed same underpass flooding event from matching photos.'
+      );
+
+      // Candidate evidence and AI comparison metadata preserved
+      assert.equal(updated.duplicateAssessment?.aiComparisonStatus, 'completed');
+      assert.equal(
+        updated.duplicateAssessment?.aiComparisonNote,
+        'Compared top 1 candidate with dual imagery.'
+      );
+      assert.equal(updated.duplicateAssessment?.candidates.length, 1);
+      assert.equal(updated.duplicateAssessment?.candidates[0].candidateIncidentId, 'FL-ACTIVE-101');
+
+      // Existing incident fields & evidence preserved
+      assert.equal(updated.reviewStatus, 'in_review');
+      assert.equal(updated.reviewerNotes, 'Initial triage note to preserve');
+      assert.equal(updated.description, pending.description);
+      assert.equal(updated.latitude, pending.latitude);
+      assert.equal(updated.longitude, pending.longitude);
+      assert.equal(updated.evidenceImageUrl, pending.evidenceImageUrl);
+
+      // Existing auditLog preserved + new entry appended
+      assert.equal(updated.auditLog.length, 3);
+      assert.deepEqual(updated.auditLog.slice(0, 2), pending.auditLog);
+      const latestAudit = updated.auditLog[2];
+      assert.equal(latestAudit.actor, 'Lead Ops Reviewer');
+      assert.ok(latestAudit.action.includes('confirmed_duplicate'));
+      assert.ok(latestAudit.action.includes('FL-ACTIVE-101'));
+      assert.equal(
+        latestAudit.note,
+        'Confirmed same underpass flooding event from matching photos.'
+      );
+
+      // GET endpoints return persisted human decision
+      const getOne = await fetch(`${baseUrl}/api/incidents/FL-PENDING-201`);
+      assert.equal(getOne.status, 200);
+      const getOneBody = (await getOne.json()) as { incident: Incident };
+      assert.equal(getOneBody.incident.duplicateAssessment?.status, 'confirmed_duplicate');
+      assert.equal(getOneBody.incident.duplicateAssessment?.primaryIncidentId, 'FL-ACTIVE-101');
+
+      const getAll = await fetch(`${baseUrl}/api/incidents`);
+      assert.equal(getAll.status, 200);
+      const getAllBody = (await getAll.json()) as { incidents: Incident[] };
+      const inList = getAllBody.incidents.find((i) => i.id === 'FL-PENDING-201');
+      assert.equal(inList?.duplicateAssessment?.status, 'confirmed_duplicate');
+
+      // Primary incident remains completely unchanged
+      const currentPrimary = store.find((i) => i.id === 'FL-ACTIVE-101');
+      assert.deepEqual(currentPrimary, primarySnapshot);
+
+      // Human decision cannot be overwritten
+      const overwriteRes = await fetch(`${baseUrl}/api/incidents/FL-PENDING-201/duplicate-review`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          decision: 'not_duplicate',
+          reviewerName: 'Another Reviewer',
+          reviewNote: 'Attempted overwrite',
+        }),
+      });
+      assert.equal(overwriteRes.status, 409);
+      const storedAfterOverwrite = store.find((i) => i.id === 'FL-PENDING-201');
+      assert.equal(storedAfterOverwrite?.duplicateAssessment?.status, 'confirmed_duplicate');
+      assert.equal(storedAfterOverwrite?.duplicateAssessment?.reviewedBy, 'Lead Ops Reviewer');
+    }
+  );
+});
+
+test('POST /api/incidents/:id/duplicate-review marks not_duplicate, preserves candidates/auditLog, and blocks overwrites', async () => {
+  const nowMs = Date.now();
+  const pending = makePendingPossibleDuplicate(nowMs);
+  const seed = [...makeSeedIncidents(nowMs), pending];
+
+  await withTestServer(seed, {}, async (baseUrl, store) => {
+    const res = await fetch(`${baseUrl}/api/incidents/FL-PENDING-201/duplicate-review`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        decision: 'not_duplicate',
+        reviewerName: 'Hydrology Reviewer',
+        reviewNote: 'Distinct westbound ramp impact confirmed on field call.',
+      }),
+    });
+
+    assert.equal(res.status, 200);
+    const data = (await res.json()) as { incident: Incident };
+    const updated = data.incident;
+
+    assert.equal(updated.duplicateAssessment?.status, 'not_duplicate');
+    assert.equal(updated.duplicateAssessment?.primaryIncidentId, undefined);
+    assert.equal(updated.duplicateAssessment?.reviewedBy, 'Hydrology Reviewer');
+    assert.ok(updated.duplicateAssessment?.reviewedAt);
+    assert.equal(
+      updated.duplicateAssessment?.reviewNote,
+      'Distinct westbound ramp impact confirmed on field call.'
+    );
+    assert.equal(updated.duplicateAssessment?.candidates.length, 1);
+    assert.equal(updated.duplicateAssessment?.aiComparisonStatus, 'completed');
+    assert.equal(updated.auditLog.length, 3);
+    assert.deepEqual(updated.auditLog.slice(0, 2), pending.auditLog);
+    assert.equal(updated.auditLog[2].actor, 'Hydrology Reviewer');
+    assert.ok(updated.auditLog[2].action.includes('not_duplicate'));
+
+    const overwriteRes = await fetch(`${baseUrl}/api/incidents/FL-PENDING-201/duplicate-review`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        decision: 'confirmed_duplicate',
+        primaryIncidentId: 'FL-ACTIVE-101',
+        reviewerName: 'Second Reviewer',
+      }),
+    });
+    assert.equal(overwriteRes.status, 409);
+    const stored = store.find((i) => i.id === 'FL-PENDING-201');
+    assert.equal(stored?.duplicateAssessment?.status, 'not_duplicate');
+  });
+});
+
+test('POST /api/incidents/:id/duplicate-review validates missing target/primary, non-pending state, self-ref, ineligible primary, and malformed payloads', async () => {
+  const nowMs = Date.now();
+  const pending = makePendingPossibleDuplicate(nowMs);
+  const notPending = makePendingPossibleDuplicate(nowMs, {
+    id: 'FL-NONE-202',
+    duplicateAssessment: {
+      status: 'none',
+      candidates: [],
+      lastCheckedAt: new Date(nowMs).toISOString(),
+      aiComparisonStatus: 'not_needed',
+    },
+  });
+  const seed = [...makeSeedIncidents(nowMs), pending, notPending];
+
+  await withTestServer(seed, {}, async (baseUrl) => {
+    // 1. Missing target incident -> 404
+    const missingTarget = await fetch(`${baseUrl}/api/incidents/FL-DOES-NOT-EXIST/duplicate-review`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        decision: 'not_duplicate',
+        reviewerName: 'Reviewer A',
+      }),
+    });
+    assert.equal(missingTarget.status, 404);
+
+    // 2. Missing primary incident -> 404
+    const missingPrimary = await fetch(`${baseUrl}/api/incidents/FL-PENDING-201/duplicate-review`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        decision: 'confirmed_duplicate',
+        primaryIncidentId: 'FL-PRIMARY-MISSING',
+        reviewerName: 'Reviewer A',
+      }),
+    });
+    assert.equal(missingPrimary.status, 404);
+
+    // 3. Target not awaiting duplicate review -> 409
+    const notAwaiting = await fetch(`${baseUrl}/api/incidents/FL-NONE-202/duplicate-review`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        decision: 'not_duplicate',
+        reviewerName: 'Reviewer A',
+      }),
+    });
+    assert.equal(notAwaiting.status, 409);
+
+    // 4. Self-reference as primary incident -> 400
+    const selfRef = await fetch(`${baseUrl}/api/incidents/FL-PENDING-201/duplicate-review`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        decision: 'confirmed_duplicate',
+        primaryIncidentId: 'FL-PENDING-201',
+        reviewerName: 'Reviewer A',
+      }),
+    });
+    assert.equal(selfRef.status, 400);
+
+    // 5a. Dismissed primary incident -> 400
+    const dismissedPrimary = await fetch(`${baseUrl}/api/incidents/FL-PENDING-201/duplicate-review`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        decision: 'confirmed_duplicate',
+        primaryIncidentId: 'FL-DISMISSED-102',
+        reviewerName: 'Reviewer A',
+      }),
+    });
+    assert.equal(dismissedPrimary.status, 400);
+
+    // 5b. Already confirmed_duplicate primary incident -> 400
+    const confirmedPrimary = await fetch(`${baseUrl}/api/incidents/FL-PENDING-201/duplicate-review`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        decision: 'confirmed_duplicate',
+        primaryIncidentId: 'FL-CONFIRMED-DUP-103',
+        reviewerName: 'Reviewer A',
+      }),
+    });
+    assert.equal(confirmedPrimary.status, 400);
+
+    // 6a. Invalid decision -> 400
+    const badDecision = await fetch(`${baseUrl}/api/incidents/FL-PENDING-201/duplicate-review`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        decision: 'possible_duplicate',
+        reviewerName: 'Reviewer A',
+      }),
+    });
+    assert.equal(badDecision.status, 400);
+
+    // 6b. Empty / missing / >100 char reviewerName -> 400
+    const emptyReviewer = await fetch(`${baseUrl}/api/incidents/FL-PENDING-201/duplicate-review`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        decision: 'not_duplicate',
+        reviewerName: '   ',
+      }),
+    });
+    assert.equal(emptyReviewer.status, 400);
+
+    const longReviewer = await fetch(`${baseUrl}/api/incidents/FL-PENDING-201/duplicate-review`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        decision: 'not_duplicate',
+        reviewerName: 'R'.repeat(101),
+      }),
+    });
+    assert.equal(longReviewer.status, 400);
+
+    // 6c. Missing primaryIncidentId for confirmed_duplicate -> 400
+    const missingPrimaryId = await fetch(`${baseUrl}/api/incidents/FL-PENDING-201/duplicate-review`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        decision: 'confirmed_duplicate',
+        reviewerName: 'Reviewer A',
+      }),
+    });
+    assert.equal(missingPrimaryId.status, 400);
+
+    // 6d. Review note exceeding 1000 characters -> 400
+    const longNote = await fetch(`${baseUrl}/api/incidents/FL-PENDING-201/duplicate-review`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        decision: 'not_duplicate',
+        reviewerName: 'Reviewer A',
+        reviewNote: 'N'.repeat(1001),
+      }),
+    });
+    assert.equal(longNote.status, 400);
+  });
+});
+
+test('POST /api/incidents/:id/duplicate-review rejects oversized reviewed incident without losing evidence', async () => {
+  const nowMs = Date.now();
+  const nearLimitPending = makePendingPossibleDuplicate(nowMs, {
+    id: 'FL-NEAR-LIMIT-203',
+    evidenceImageUrl: makeFakeJpegDataUrl(440 * 1024), // ~601 KB base64
+    description: 'D'.repeat(317_000), // Just under 920,000 bytes before review metadata + note are appended
+  });
+  assert.ok(getSerializedDocBytes(nearLimitPending) <= MAX_FIRESTORE_SERIALIZED_BYTES);
+
+  const seed = [...makeSeedIncidents(nowMs), nearLimitPending];
+  let updateCalled = false;
+
+  await withTestServer(
+    seed,
+    {
+      updateIncidentRecord: async (incident) => {
+        updateCalled = true;
+        return { incident, persistedTo: 'json_fallback' };
+      },
+    },
+    async (baseUrl, store) => {
+      const res = await fetch(`${baseUrl}/api/incidents/FL-NEAR-LIMIT-203/duplicate-review`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          decision: 'confirmed_duplicate',
+          primaryIncidentId: 'FL-ACTIVE-101',
+          reviewerName: 'Senior Duty Reviewer',
+          reviewNote: 'N'.repeat(950),
+        }),
+      });
+
+      assert.equal(res.status, 400);
+      const body = (await res.json()) as { error: string };
+      assert.ok(body.error.includes('920 KB'));
+      assert.equal(updateCalled, false);
+
+      // Stored incident retains original evidenceImageUrl and pending duplicateAssessment intact
+      const stored = store.find((i) => i.id === 'FL-NEAR-LIMIT-203');
+      assert.equal(stored?.evidenceImageUrl, nearLimitPending.evidenceImageUrl);
+      assert.equal(stored?.duplicateAssessment?.status, 'possible_duplicate');
+      assert.equal(stored?.auditLog.length, nearLimitPending.auditLog.length);
+    }
+  );
+
+  // Also verify repository updateIncidentRecord rejects oversized reviewed incident directly without stripping evidenceImageUrl
+  const oversizedReviewed: Incident = {
+    ...nearLimitPending,
+    duplicateAssessment: {
+      ...nearLimitPending.duplicateAssessment!,
+      status: 'confirmed_duplicate',
+      primaryIncidentId: 'FL-ACTIVE-101',
+      reviewedBy: 'Senior Duty Reviewer',
+      reviewedAt: new Date(nowMs).toISOString(),
+      reviewNote: 'N'.repeat(950),
+    },
+  };
+  assert.ok(getSerializedDocBytes(oversizedReviewed) > MAX_FIRESTORE_SERIALIZED_BYTES);
+  await assert.rejects(
+    () => updateIncidentRecord(oversizedReviewed),
+    (err) => err instanceof FirestoreDocumentSizeError && err.statusCode === 400
+  );
+});
+
+test('POST /api/reset-demo returns HTTP 403 when NODE_ENV is production', async () => {
+  const prevEnv = process.env.NODE_ENV;
+  process.env.NODE_ENV = 'production';
+  let resetCalled = false;
+  const app = createApiApp({
+    resetDemoIncidents: async () => {
+      resetCalled = true;
+      return { incidents: [], persistedTo: 'firestore' };
+    },
+  });
+
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, resolve));
+  const address = server.address() as { port: number };
+
+  try {
+    const res = await fetch(`http://127.0.0.1:${address.port}/api/reset-demo`, {
+      method: 'POST',
+    });
+    assert.equal(res.status, 403);
+    const body = (await res.json()) as { error: string };
+    assert.ok(body.error.includes('disabled in production mode'));
+    assert.equal(resetCalled, false);
+  } finally {
+    process.env.NODE_ENV = prevEnv;
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('centralized error middleware catches unexpected async rejection and returns sanitized 500 response', async () => {
+  const app = createApiApp({
+    listIncidents: async () => {
+      throw new Error('Database connection failed with internal path /secret/db/path and stack trace ...');
+    },
+  });
+
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, resolve));
+  const address = server.address() as { port: number };
+
+  try {
+    const res = await fetch(`http://127.0.0.1:${address.port}/api/incidents`);
+    assert.equal(res.status, 500);
+    const body = (await res.json()) as { error: string };
+    assert.equal(body.error, 'An unexpected server error occurred.');
+    assert.equal(body.error.includes('/secret/db/path'), false);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('existing validation and FirestoreDocumentSizeError behavior remain unchanged under asyncHandler', async () => {
+  const app = createApiApp();
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, resolve));
+  const address = server.address() as { port: number };
+
+  try {
+    const res = await fetch(`http://127.0.0.1:${address.port}/api/incidents`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(res.status, 400);
+    const body = (await res.json()) as { error: string };
+    assert.equal(body.error, 'Title, description, and location name are required.');
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});

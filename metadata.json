@@ -1,0 +1,6 @@
+{
+  "name": "FloodLens",
+  "description": "AI-powered disaster intelligence and emergency coordination platform for flood monitoring, field evidence intake, and human verification.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
