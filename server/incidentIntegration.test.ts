@@ -1,8 +1,14 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import test from 'node:test';
-import { createApiApp, type ServerDependencies } from '../server.ts';
-import { refineDuplicateAssessmentWithGemini } from './geminiService.ts';
+import type { NextFunction, Request, Response } from 'express';
+import {
+  apiErrorHandler,
+  asyncHandler,
+  createApiApp,
+  type ServerDependencies,
+} from '../server.ts';
+import { GeminiServiceError, refineDuplicateAssessmentWithGemini } from './geminiService.ts';
 import { MAX_FIRESTORE_SERIALIZED_BYTES, MAX_SERVER_IMAGE_BYTES } from './imageValidation.ts';
 import {
   FirestoreDocumentSizeError,
@@ -11,6 +17,12 @@ import {
   saveNewIncident,
   updateIncidentRecord,
 } from './incidentRepository.ts';
+import {
+  DEFAULT_RATE_LIMIT_CONFIGS,
+  InMemoryRateLimiter,
+  resolveTrustProxySetting,
+  validateJsonObjectBody,
+} from './rateLimiter.ts';
 import type { Incident } from '../src/types/incident.ts';
 
 function makeFakeJpegDataUrl(decodedBytes = 2048): string {
@@ -1252,21 +1264,719 @@ test('centralized error middleware catches unexpected async rejection and return
 });
 
 test('existing validation and FirestoreDocumentSizeError behavior remain unchanged under asyncHandler', async () => {
-  const app = createApiApp();
-  const server = http.createServer(app);
-  await new Promise<void>((resolve) => server.listen(0, resolve));
-  const address = server.address() as { port: number };
+  const nowMs = Date.now();
+  const seed = makeSeedIncidents(nowMs);
 
-  try {
-    const res = await fetch(`http://127.0.0.1:${address.port}/api/incidents`, {
+  await withTestServer(
+    seed,
+    {
+      saveNewIncident: async () => {
+        throw new FirestoreDocumentSizeError(960_000);
+      },
+      updateIncidentRecord: async () => {
+        throw new FirestoreDocumentSizeError(970_000);
+      },
+    },
+    async (baseUrl) => {
+      const invalidRes = await fetch(`${baseUrl}/api/incidents`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      assert.equal(invalidRes.status, 400);
+      const invalidBody = (await invalidRes.json()) as { error: string };
+      assert.equal(invalidBody.error, 'Title, description, and location name are required.');
+
+      const postOversizedRes = await fetch(`${baseUrl}/api/incidents`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: 'Oversized persistence trigger',
+          description: 'Verifies FirestoreDocumentSizeError preserves HTTP 400 contract.',
+          category: 'Road Flooding',
+          severity: 'high',
+          locationName: 'Test Bridge',
+          sector: 'North Basin',
+          latitude: 45.52,
+          longitude: -122.67,
+          reportedBy: 'Test Unit',
+          runAiAnalysis: false,
+        }),
+      });
+      assert.equal(postOversizedRes.status, 400);
+      const postOversizedBody = (await postOversizedRes.json()) as { error: string };
+      assert.ok(postOversizedBody.error.includes('920 KB'));
+
+      const patchOversizedRes = await fetch(`${baseUrl}/api/incidents/FL-ACTIVE-101/review`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          reviewStatus: 'verified',
+          reviewerName: 'Ops Lead',
+          reviewerNotes: 'Verified flood depth.',
+        }),
+      });
+      assert.equal(patchOversizedRes.status, 400);
+      const patchOversizedBody = (await patchOversizedRes.json()) as { error: string };
+      assert.ok(patchOversizedBody.error.includes('920 KB'));
+    }
+  );
+});
+
+test('asyncHandler forwards synchronous throws, asynchronous rejections, and ignores unexpected return values safely', async () => {
+  const fakeReq = {} as Request;
+  const fakeRes = {} as Response;
+
+  // Synchronous throw
+  const syncErr = new Error('Sync failure inside handler');
+  const syncForwarded = await new Promise<unknown>((resolve) => {
+    const handler = asyncHandler(() => {
+      throw syncErr;
+    });
+    handler(fakeReq, fakeRes, ((err?: unknown) => resolve(err)) as NextFunction);
+  });
+  assert.equal(syncForwarded, syncErr);
+
+  // Asynchronous rejection
+  const asyncErr = new Error('Async rejection inside handler');
+  const asyncForwarded = await new Promise<unknown>((resolve) => {
+    const handler = asyncHandler(async () => {
+      throw asyncErr;
+    });
+    handler(fakeReq, fakeRes, ((err?: unknown) => resolve(err)) as NextFunction);
+  });
+  assert.equal(asyncForwarded, asyncErr);
+
+  // Unexpected synchronous non-Promise return value does not throw or call next(err)
+  let nextCalled = false;
+  const weirdReturnHandler = asyncHandler(() => 42);
+  weirdReturnHandler(fakeReq, fakeRes, (() => {
+    nextCalled = true;
+  }) as NextFunction);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(nextCalled, false);
+});
+
+test('unexpected rejections from PATCH review, POST duplicate-review, and POST analyze return sanitized 500 without leaking internals', async () => {
+  const nowMs = Date.now();
+  const pending = makePendingPossibleDuplicate(nowMs);
+  const seed = [...makeSeedIncidents(nowMs), pending];
+  const secretLeak = 'INTERNAL_SECRET_DB_URI=postgres://admin:pw@internal/floodlens';
+
+  await withTestServer(
+    seed,
+    {
+      updateIncidentRecord: async () => {
+        const err = Object.assign(new Error(`Write failed: ${secretLeak}`), {
+          code: 'RAW_DB_INTERNAL_CODE',
+        });
+        throw err;
+      },
+      analyzeIncidentWithGemini: async () => ({
+        summary: 'Flooding observed in westbound lanes.',
+        observedHazards: ['Submerged roadway'],
+        estimatedWaterDepth: 'Knee-deep',
+        suggestedSeverity: 'high',
+        confidenceLevel: 'high',
+        uncertaintyFactors: [],
+        recommendedVerificationSteps: ['Confirm barricade'],
+        modelUsed: 'gemini-mock',
+        analyzedAt: new Date(nowMs).toISOString(),
+      }),
+    },
+    async (baseUrl) => {
+      // PATCH /api/incidents/:id/review
+      const reviewRes = await fetch(`${baseUrl}/api/incidents/FL-ACTIVE-101/review`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          reviewStatus: 'verified',
+          reviewerName: 'Ops Reviewer',
+        }),
+      });
+      assert.equal(reviewRes.status, 500);
+      const reviewText = await reviewRes.text();
+      const reviewBody = JSON.parse(reviewText) as { error: string; code?: string };
+      assert.equal(reviewBody.error, 'An unexpected server error occurred.');
+      assert.equal(reviewBody.code, undefined);
+      assert.equal(reviewText.includes(secretLeak), false);
+      assert.equal(reviewText.includes('RAW_DB_INTERNAL_CODE'), false);
+      assert.equal(reviewText.includes('Error:'), false);
+
+      // POST /api/incidents/:id/duplicate-review
+      const dupRes = await fetch(`${baseUrl}/api/incidents/FL-PENDING-201/duplicate-review`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          decision: 'not_duplicate',
+          reviewerName: 'Lead Reviewer',
+          reviewNote: 'Confirmed distinct incident.',
+        }),
+      });
+      assert.equal(dupRes.status, 500);
+      const dupText = await dupRes.text();
+      const dupBody = JSON.parse(dupText) as { error: string; code?: string };
+      assert.equal(dupBody.error, 'An unexpected server error occurred.');
+      assert.equal(dupBody.code, undefined);
+      assert.equal(dupText.includes(secretLeak), false);
+      assert.equal(dupText.includes('RAW_DB_INTERNAL_CODE'), false);
+
+      // POST /api/incidents/:id/analyze retains allowlisted code: INTERNAL_ERROR
+      const analyzeRes = await fetch(`${baseUrl}/api/incidents/FL-ACTIVE-101/analyze`, {
+        method: 'POST',
+      });
+      assert.equal(analyzeRes.status, 500);
+      const analyzeText = await analyzeRes.text();
+      const analyzeBody = JSON.parse(analyzeText) as { error: string; code?: string };
+      assert.equal(analyzeBody.error, 'An unexpected server error occurred.');
+      assert.equal(analyzeBody.code, 'INTERNAL_ERROR');
+      assert.equal(analyzeText.includes(secretLeak), false);
+      assert.equal(analyzeText.includes('RAW_DB_INTERNAL_CODE'), false);
+    }
+  );
+});
+
+test('POST /api/incidents/:id/analyze preserves GeminiServiceError and FirestoreDocumentSizeError contracts', async () => {
+  const nowMs = Date.now();
+  const seed = makeSeedIncidents(nowMs);
+
+  await withTestServer(
+    seed,
+    {
+      analyzeIncidentWithGemini: async () => {
+        throw new GeminiServiceError('Gemini API key missing.', 503, 'GEMINI_NOT_CONFIGURED');
+      },
+    },
+    async (baseUrl) => {
+      const res = await fetch(`${baseUrl}/api/incidents/FL-ACTIVE-101/analyze`, {
+        method: 'POST',
+      });
+      assert.equal(res.status, 503);
+      const body = (await res.json()) as { error: string; code: string };
+      assert.equal(body.error, 'Gemini API key missing.');
+      assert.equal(body.code, 'GEMINI_NOT_CONFIGURED');
+    }
+  );
+
+  await withTestServer(
+    seed,
+    {
+      analyzeIncidentWithGemini: async () => ({
+        summary: 'Flooding confirmed.',
+        observedHazards: ['Deep water'],
+        estimatedWaterDepth: 'Waist-deep',
+        suggestedSeverity: 'critical',
+        confidenceLevel: 'high',
+        uncertaintyFactors: [],
+        recommendedVerificationSteps: [],
+        modelUsed: 'gemini-mock',
+        analyzedAt: new Date(nowMs).toISOString(),
+      }),
+      updateIncidentRecord: async () => {
+        throw new FirestoreDocumentSizeError(950_000);
+      },
+    },
+    async (baseUrl) => {
+      const res = await fetch(`${baseUrl}/api/incidents/FL-ACTIVE-101/analyze`, {
+        method: 'POST',
+      });
+      assert.equal(res.status, 400);
+      const body = (await res.json()) as { error: string; code: string };
+      assert.ok(body.error.includes('920 KB'));
+      assert.equal(body.code, 'DOCUMENT_TOO_LARGE');
+    }
+  );
+});
+
+test('unexpected error carrying statusCode 503 is sanitized without leaking internal message or arbitrary error code', async () => {
+  const nowMs = Date.now();
+  const seed = makeSeedIncidents(nowMs);
+  const sensitiveMsg = 'Upstream gRPC backend 10.0.0.42 unavailable with token xyz';
+
+  await withTestServer(
+    seed,
+    {
+      listIncidents: async () => {
+        const err = Object.assign(new Error(sensitiveMsg), {
+          statusCode: 503,
+          code: 'UPSTREAM_GRPC_FAILURE',
+        });
+        throw err;
+      },
+    },
+    async (baseUrl) => {
+      const res = await fetch(`${baseUrl}/api/incidents`);
+      assert.equal(res.status, 503);
+      const rawText = await res.text();
+      const body = JSON.parse(rawText) as { error: string; code?: string };
+      assert.equal(body.error, 'An unexpected server error occurred.');
+      assert.equal(body.code, undefined);
+      assert.equal(rawText.includes(sensitiveMsg), false);
+      assert.equal(rawText.includes('UPSTREAM_GRPC_FAILURE'), false);
+    }
+  );
+});
+
+test('malformed JSON returns safe HTTP 400 and oversized JSON returns safe HTTP 413', async () => {
+  const nowMs = Date.now();
+  const seed = makeSeedIncidents(nowMs);
+
+  await withTestServer(seed, {}, async (baseUrl) => {
+    const malformedRes = await fetch(`${baseUrl}/api/incidents`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({}),
+      body: '{"title": "unterminated json',
     });
-    assert.equal(res.status, 400);
-    const body = (await res.json()) as { error: string };
-    assert.equal(body.error, 'Title, description, and location name are required.');
+    assert.equal(malformedRes.status, 400);
+    const malformedBody = (await malformedRes.json()) as { error: string };
+    assert.equal(malformedBody.error, 'Invalid JSON request payload.');
+
+    const oversizedPayload = JSON.stringify({
+      title: 'Oversized JSON body',
+      description: 'X'.repeat(10 * 1024 * 1024 + 4096),
+    });
+    const oversizedRes = await fetch(`${baseUrl}/api/incidents`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: oversizedPayload,
+    });
+    assert.equal(oversizedRes.status, 413);
+    const oversizedBody = (await oversizedRes.json()) as { error: string };
+    assert.equal(oversizedBody.error, 'Request payload exceeds the 10 MB limit.');
+  });
+});
+
+test('apiErrorHandler delegates to next(err) when headersSent is true and handles null, primitive, and invalid status errors safely', () => {
+  const fakeReq = {} as Request;
+
+  // headersSent === true must delegate to next(err) without attempting to send another response
+  let statusCalled = false;
+  let jsonCalled = false;
+  let delegatedErr: unknown = null;
+  const sentRes = {
+    headersSent: true,
+    locals: {},
+    status: () => {
+      statusCalled = true;
+      return sentRes;
+    },
+    json: () => {
+      jsonCalled = true;
+      return sentRes;
+    },
+  } as unknown as Response;
+
+  const boom = new Error('Late stream error');
+  apiErrorHandler(boom, fakeReq, sentRes, ((err?: unknown) => {
+    delegatedErr = err;
+  }) as NextFunction);
+
+  assert.equal(delegatedErr, boom);
+  assert.equal(statusCalled, false);
+  assert.equal(jsonCalled, false);
+
+  // Null, primitive, and out-of-range statusCode errors safely default to sanitized 500
+  const cases: unknown[] = [
+    null,
+    'raw primitive error /etc/passwd',
+    { statusCode: 7, message: 'gRPC status code 7 PERMISSION_DENIED' },
+    { statusCode: 999, message: 'Out-of-range status' },
+    { statusCode: 400.5, message: 'Non-integer status' },
+  ];
+
+  for (const errCase of cases) {
+    let capturedStatus = 0;
+    let capturedBody: unknown = null;
+    const mockRes = {
+      headersSent: false,
+      locals: { errorCode: 'NOT_ALLOWLISTED_CODE' },
+      status(code: number) {
+        capturedStatus = code;
+        return mockRes;
+      },
+      json(payload: unknown) {
+        capturedBody = payload;
+        return mockRes;
+      },
+    } as unknown as Response;
+
+    apiErrorHandler(errCase, fakeReq, mockRes, (() => {
+      throw new Error('next should not be called when headersSent is false');
+    }) as NextFunction);
+
+    assert.equal(capturedStatus, 500);
+    assert.deepEqual(capturedBody, { error: 'An unexpected server error occurred.' });
+  }
+});
+
+test('Phase 5.3: InMemoryRateLimiter hashes client identifiers, enforces limits, resets on fake-clock expiration, and never evicts active counters', () => {
+  let fakeNow = 1_700_000_000_000;
+  const limiter = new InMemoryRateLimiter({
+    name: 'unit-test-bucket',
+    maxRequests: 2,
+    windowMs: 60_000,
+    maxKeys: 2,
+    now: () => fakeNow,
+  });
+
+  const rawIpA = '198.51.100.10';
+  const rawIpB = '198.51.100.11';
+  const rawIpC = '198.51.100.12';
+  const keyA = limiter.hashClientIdentifier(rawIpA);
+  const keyB = limiter.hashClientIdentifier(rawIpB);
+  const keyC = limiter.hashClientIdentifier(rawIpC);
+
+  // Hashed key must be deterministic per instance and never expose raw IP
+  assert.equal(keyA, limiter.hashClientIdentifier(rawIpA));
+  assert.notEqual(keyA, keyB);
+  assert.equal(keyA.includes(rawIpA), false);
+  assert.equal(keyA.length, 64);
+
+  // Fill keyA to limit (2 requests allowed, 3rd blocked)
+  const a1 = limiter.check(keyA);
+  assert.equal(a1.allowed, true);
+  assert.equal(a1.remaining, 1);
+  const a2 = limiter.check(keyA);
+  assert.equal(a2.allowed, true);
+  assert.equal(a2.remaining, 0);
+  const a3 = limiter.check(keyA);
+  assert.equal(a3.allowed, false);
+  assert.equal(a3.remaining, 0);
+  assert.equal(a3.retryAfterSeconds, 60);
+
+  // Fill second slot with keyB, then flood unseen keyC while keyA and keyB are still active
+  assert.equal(limiter.check(keyB).allowed, true);
+  assert.equal(limiter.getTrackedKeyCount(), 2);
+
+  // Unseen keys route to bounded overflow without evicting active keyA
+  assert.equal(limiter.check(keyC).allowed, true);
+  assert.equal(limiter.check(limiter.hashClientIdentifier('198.51.100.13')).allowed, true);
+  assert.equal(limiter.check(limiter.hashClientIdentifier('198.51.100.14')).allowed, false);
+  assert.equal(limiter.getTrackedKeyCount(), 2);
+
+  // Active keyA must still be blocked (was NOT silently reset by overflow flood)
+  fakeNow += 15_000;
+  const aStillBlocked = limiter.check(keyA);
+  assert.equal(aStillBlocked.allowed, false);
+  assert.equal(aStillBlocked.retryAfterSeconds, 45);
+
+  // Advance clock past window expiration: keyA and overflow expire and allow requests again
+  fakeNow += 45_000;
+  const aAfterExpiry = limiter.check(keyA);
+  assert.equal(aAfterExpiry.allowed, true);
+  assert.equal(aAfterExpiry.remaining, 1);
+  assert.equal(limiter.pruneExpired(), 1); // expired keyB pruned cleanly
+});
+
+test('Phase 5.3: POST /api/incidents/:id/analyze enforces 6/5m limit with 429, Retry-After, fake-clock reset, and independent route buckets', async () => {
+  let fakeNow = 1_700_000_000_000;
+  const seed = makeSeedIncidents(fakeNow);
+  let analyzeCalls = 0;
+
+  await withTestServer(
+    seed,
+    {
+      rateLimitClock: () => fakeNow,
+      trustProxy: false,
+      analyzeIncidentWithGemini: async () => {
+        analyzeCalls += 1;
+        return {
+          summary: 'Standing water observed across westbound lanes.',
+          observedHazards: ['Submerged lanes'],
+          estimatedWaterDepth: 'Knee-deep',
+          suggestedSeverity: 'high',
+          confidenceLevel: 'high',
+          uncertaintyFactors: [],
+          recommendedVerificationSteps: ['Confirm pump status'],
+          modelUsed: 'gemini-mock',
+          analyzedAt: new Date(fakeNow).toISOString(),
+        };
+      },
+    },
+    async (baseUrl) => {
+      const limit = DEFAULT_RATE_LIMIT_CONFIGS.analyze.maxRequests;
+
+      // Requests up to the limit succeed and report decreasing RateLimit-Remaining
+      for (let i = 0; i < limit; i += 1) {
+        const res = await fetch(`${baseUrl}/api/incidents/FL-ACTIVE-101/analyze`, {
+          method: 'POST',
+        });
+        assert.equal(res.status, 200);
+        assert.equal(res.headers.get('ratelimit-limit'), String(limit));
+        assert.equal(res.headers.get('ratelimit-remaining'), String(limit - 1 - i));
+      }
+      assert.equal(analyzeCalls, limit);
+
+      // (limit + 1)th request returns HTTP 429 with Retry-After and safe JSON contract
+      fakeNow += 30_000; // 30s elapsed in 300s window -> 270s remaining
+      const blockedRes = await fetch(`${baseUrl}/api/incidents/FL-ACTIVE-101/analyze`, {
+        method: 'POST',
+      });
+      assert.equal(blockedRes.status, 429);
+      assert.equal(blockedRes.headers.get('retry-after'), '270');
+      assert.equal(blockedRes.headers.get('ratelimit-limit'), String(limit));
+      assert.equal(blockedRes.headers.get('ratelimit-remaining'), '0');
+      const blockedBody = (await blockedRes.json()) as {
+        error: string;
+        retryAfterSeconds: number;
+      };
+      assert.ok(blockedBody.error.toLowerCase().includes('too many'));
+      assert.equal(blockedBody.retryAfterSeconds, 270);
+      assert.equal(analyzeCalls, limit);
+
+      // Spoofed X-Forwarded-For headers must NOT bypass the limit when trust proxy is disabled
+      const spoofedRes = await fetch(`${baseUrl}/api/incidents/FL-ACTIVE-101/analyze`, {
+        method: 'POST',
+        headers: { 'X-Forwarded-For': '203.0.113.99, 198.51.100.77' },
+      });
+      assert.equal(spoofedRes.status, 429);
+
+      // Independent route buckets remain completely unaffected while analyze is throttled
+      const getRes = await fetch(`${baseUrl}/api/incidents`);
+      assert.equal(getRes.status, 200);
+
+      const patchRes = await fetch(`${baseUrl}/api/incidents/FL-ACTIVE-101/review`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          reviewStatus: 'verified',
+          reviewerName: 'Ops Lead',
+        }),
+      });
+      assert.equal(patchRes.status, 200);
+
+      // Advance fake clock past 5-minute window expiration -> analyze works again
+      fakeNow += 270_000;
+      const recoveredRes = await fetch(`${baseUrl}/api/incidents/FL-ACTIVE-101/analyze`, {
+        method: 'POST',
+      });
+      assert.equal(recoveredRes.status, 200);
+      assert.equal(recoveredRes.headers.get('ratelimit-remaining'), String(limit - 1));
+      assert.equal(analyzeCalls, limit + 1);
+    }
+  );
+});
+
+test('Phase 5.3: invalid requests (bad IDs, malformed/null/array bodies, missing fields, excessive query params) return 400 without consuming route quota or calling Firestore', async () => {
+  let fakeNow = 1_700_000_000_000;
+  const seed = makeSeedIncidents(fakeNow);
+  let getByIdCalls = 0;
+
+  await withTestServer(
+    seed,
+    {
+      rateLimitClock: () => fakeNow,
+      trustProxy: false,
+      getIncidentById: async (id) => {
+        getByIdCalls += 1;
+        return seed.find((item) => item.id === id) ?? null;
+      },
+      analyzeIncidentWithGemini: async () => ({
+        summary: 'Verified flooding.',
+        observedHazards: ['Standing water'],
+        estimatedWaterDepth: 'Ankle-deep',
+        suggestedSeverity: 'medium',
+        confidenceLevel: 'high',
+        uncertaintyFactors: [],
+        recommendedVerificationSteps: [],
+        modelUsed: 'gemini-mock',
+        analyzedAt: new Date(fakeNow).toISOString(),
+      }),
+    },
+    async (baseUrl) => {
+      // 1. Invalid incident IDs on GET / PATCH / POST duplicate-review / POST analyze -> 400 before DB & quota
+      const invalidIds = ['..%2Fetc%2Fpasswd', 'bad%20id!', 'A'.repeat(65)];
+      for (const badId of invalidIds) {
+        const g = await fetch(`${baseUrl}/api/incidents/${badId}`);
+        assert.equal(g.status, 400);
+        const a = await fetch(`${baseUrl}/api/incidents/${badId}/analyze`, { method: 'POST' });
+        assert.equal(a.status, 400);
+      }
+      assert.equal(getByIdCalls, 0);
+
+      // Analyze quota must still have full capacity (6) after invalid ID calls
+      const validAnalyze = await fetch(`${baseUrl}/api/incidents/FL-ACTIVE-101/analyze`, {
+        method: 'POST',
+      });
+      assert.equal(validAnalyze.status, 200);
+      assert.equal(
+        validAnalyze.headers.get('ratelimit-remaining'),
+        String(DEFAULT_RATE_LIMIT_CONFIGS.analyze.maxRequests - 1)
+      );
+
+      // 2. Malformed, null, array, and missing-field bodies on POST /api/incidents do NOT consume submit quota
+      for (let i = 0; i < 12; i += 1) {
+        const badBody =
+          i % 4 === 0
+            ? '{"broken'
+            : i % 4 === 1
+              ? 'null'
+              : i % 4 === 2
+                ? '[]'
+                : JSON.stringify({ title: 'Missing description & location' });
+        const res = await fetch(`${baseUrl}/api/incidents`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: badBody,
+        });
+        assert.equal(res.status, 400);
+      }
+
+      // First valid submission must still see full submit quota minus 1 (9 remaining out of 10)
+      const validSubmit = await fetch(`${baseUrl}/api/incidents`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: 'Culvert backup at Oak Street',
+          description: 'Water pooling across southbound lane.',
+          category: 'Drainage Backup',
+          severity: 'medium',
+          locationName: 'Oak Street Culvert',
+          sector: 'South Basin',
+          latitude: 45.512,
+          longitude: -122.662,
+          reportedBy: 'Field Scout',
+          runAiAnalysis: false,
+        }),
+      });
+      assert.equal(validSubmit.status, 201);
+      assert.equal(
+        validSubmit.headers.get('ratelimit-remaining'),
+        String(DEFAULT_RATE_LIMIT_CONFIGS.submit.maxRequests - 1)
+      );
+
+      // 3. Array body and invalid status on PATCH /review do NOT consume review quota
+      const arrayPatch = await fetch(`${baseUrl}/api/incidents/FL-ACTIVE-101/review`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: '[]',
+      });
+      assert.equal(arrayPatch.status, 400);
+
+      const invalidStatusPatch = await fetch(`${baseUrl}/api/incidents/FL-ACTIVE-101/review`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reviewStatus: 'not_a_real_status' }),
+      });
+      assert.equal(invalidStatusPatch.status, 400);
+
+      const validPatch = await fetch(`${baseUrl}/api/incidents/FL-ACTIVE-101/review`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reviewStatus: 'verified', reviewerName: 'Ops Lead' }),
+      });
+      assert.equal(validPatch.status, 200);
+      assert.equal(
+        validPatch.headers.get('ratelimit-remaining'),
+        String(DEFAULT_RATE_LIMIT_CONFIGS.review.maxRequests - 1)
+      );
+
+      // 4. Excessive query parameters (>16 params or >1024 chars) return 400 before handlers
+      const manyParams = Array.from({ length: 17 }, (_, i) => `k${i}=v${i}`).join('&');
+      const tooManyParamsRes = await fetch(`${baseUrl}/api/incidents?${manyParams}`);
+      assert.equal(tooManyParamsRes.status, 400);
+
+      const hugeQueryRes = await fetch(`${baseUrl}/api/incidents?q=${'a'.repeat(1100)}`);
+      assert.equal(hugeQueryRes.status, 400);
+    }
+  );
+});
+
+test('Phase 5.3: POST /api/reset-demo enforces 3/10m limit in dev, preserves 403 in production, and fresh server instance starts with clean counters', async () => {
+  let fakeNow = 1_700_000_000_000;
+  const seed = makeSeedIncidents(fakeNow);
+  const prevEnv = process.env.NODE_ENV;
+
+  try {
+    process.env.NODE_ENV = 'development';
+    let resetCalls = 0;
+
+    // Server instance 1: exhaust reset-demo limit (3 allowed, 4th -> 429)
+    await withTestServer(
+      seed,
+      {
+        rateLimitClock: () => fakeNow,
+        trustProxy: false,
+        resetDemoIncidents: async () => {
+          resetCalls += 1;
+          return { incidents: seed, persistedTo: 'json_fallback' };
+        },
+      },
+      async (baseUrl) => {
+        for (let i = 0; i < 3; i += 1) {
+          const res = await fetch(`${baseUrl}/api/reset-demo`, { method: 'POST' });
+          assert.equal(res.status, 200);
+        }
+        assert.equal(resetCalls, 3);
+
+        const fourth = await fetch(`${baseUrl}/api/reset-demo`, { method: 'POST' });
+        assert.equal(fourth.status, 429);
+        assert.equal(fourth.headers.get('retry-after'), '600');
+        assert.equal(resetCalls, 3);
+
+        // Production guard still blocks with 403 ahead of rate limiter
+        process.env.NODE_ENV = 'production';
+        const prodBlocked = await fetch(`${baseUrl}/api/reset-demo`, { method: 'POST' });
+        assert.equal(prodBlocked.status, 403);
+        process.env.NODE_ENV = 'development';
+      }
+    );
+
+    // Server instance 2 (simulating process restart): in-memory buckets start fresh
+    await withTestServer(
+      seed,
+      {
+        rateLimitClock: () => fakeNow,
+        trustProxy: false,
+        resetDemoIncidents: async () => {
+          resetCalls += 1;
+          return { incidents: seed, persistedTo: 'json_fallback' };
+        },
+      },
+      async (baseUrl) => {
+        const afterRestart = await fetch(`${baseUrl}/api/reset-demo`, { method: 'POST' });
+        assert.equal(afterRestart.status, 200);
+        assert.equal(afterRestart.headers.get('ratelimit-remaining'), '2');
+        assert.equal(resetCalls, 4);
+      }
+    );
   } finally {
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    process.env.NODE_ENV = prevEnv;
+  }
+});
+
+test('Phase 5.3: resolveTrustProxySetting never blindly trusts all proxies and validateJsonObjectBody rejects null, arrays, and primitives', () => {
+  assert.equal(resolveTrustProxySetting({}), false);
+  assert.equal(resolveTrustProxySetting({ TRUST_PROXY_HOPS: '0' }), false);
+  assert.equal(resolveTrustProxySetting({ TRUST_PROXY_HOPS: '1' }), 1);
+  assert.equal(resolveTrustProxySetting({ TRUST_PROXY_HOPS: '2' }), 2);
+  assert.equal(resolveTrustProxySetting({ TRUST_PROXY_HOPS: 'true' }), false);
+  assert.equal(resolveTrustProxySetting({ TRUST_PROXY_HOPS: '99' }), false);
+  assert.equal(resolveTrustProxySetting({ K_SERVICE: 'floodlens-service' }), 1);
+
+  const middleware = validateJsonObjectBody('Body must be an object.');
+  for (const invalidBody of [null, undefined, [], 'text', 123]) {
+    let statusCode = 0;
+    let jsonPayload: unknown = null;
+    let nextCalled = false;
+    const req = { body: invalidBody } as unknown as Request;
+    const res = {
+      status(code: number) {
+        statusCode = code;
+        return res;
+      },
+      json(payload: unknown) {
+        jsonPayload = payload;
+        return res;
+      },
+    } as unknown as Response;
+
+    middleware(req, res, (() => {
+      nextCalled = true;
+    }) as NextFunction);
+
+    assert.equal(nextCalled, false);
+    assert.equal(statusCode, 400);
+    assert.deepEqual(jsonPayload, { error: 'Body must be an object.' });
   }
 });

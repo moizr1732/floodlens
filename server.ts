@@ -32,6 +32,16 @@ import {
   saveNewIncident,
   updateIncidentRecord,
 } from './server/incidentRepository.ts';
+import {
+  createRateLimitMiddleware,
+  DEFAULT_RATE_LIMIT_CONFIGS,
+  INCIDENT_ID_REGEX,
+  InMemoryRateLimiter,
+  resolveTrustProxySetting,
+  validateIncidentId,
+  validateJsonObjectBody,
+  validateQueryParams,
+} from './server/rateLimiter.ts';
 import type {
   CreateIncidentPayload,
   DuplicateAssessment,
@@ -70,6 +80,8 @@ export interface ServerDependencies {
   refineDuplicateAssessmentWithGemini: typeof refineDuplicateAssessmentWithGemini;
   testFirestoreReadConnection: typeof testFirestoreReadConnection;
   isGeminiConfigured: typeof isGeminiConfigured;
+  rateLimitClock?: () => number;
+  trustProxy?: boolean | number;
 }
 
 const DEFAULT_DEPS: ServerDependencies = {
@@ -137,25 +149,285 @@ function sanitizeAssessmentForSubmission(assessment: DuplicateAssessment): Dupli
   };
 }
 
+export type AsyncRouteHandler = (
+  req: express.Request,
+  res: express.Response,
+  next: express.NextFunction
+) => unknown;
+
+export function asyncHandler(fn: AsyncRouteHandler): express.RequestHandler {
+  return (req, res, next) => {
+    Promise.resolve()
+      .then(() => fn(req, res, next))
+      .catch(next);
+  };
+}
+
+const ALLOWLISTED_INTERNAL_ERROR_CODES = new Set<string>(['INTERNAL_ERROR']);
+
+function extractValidHttpErrorStatus(err: unknown): number {
+  if (!err || typeof err !== 'object') {
+    return 500;
+  }
+  const record = err as { statusCode?: unknown; status?: unknown };
+  const candidate =
+    typeof record.statusCode === 'number'
+      ? record.statusCode
+      : typeof record.status === 'number'
+        ? record.status
+        : undefined;
+  if (
+    typeof candidate === 'number' &&
+    Number.isInteger(candidate) &&
+    candidate >= 400 &&
+    candidate <= 599
+  ) {
+    return candidate;
+  }
+  return 500;
+}
+
+export const apiErrorHandler: express.ErrorRequestHandler = (err, _req, res, next) => {
+  if (res.headersSent) {
+    return next(err);
+  }
+
+  const status = extractValidHttpErrorStatus(err);
+  const errObj = err && typeof err === 'object' ? (err as { type?: unknown }) : null;
+
+  if (
+    err instanceof SyntaxError &&
+    status === 400 &&
+    ('body' in err || errObj?.type === 'entity.parse.failed')
+  ) {
+    res.status(400).json({ error: 'Invalid JSON request payload.' });
+    return;
+  }
+
+  if (status === 413 || errObj?.type === 'entity.too.large') {
+    res.status(413).json({ error: 'Request payload exceeds the 10 MB limit.' });
+    return;
+  }
+
+  if (
+    status >= 400 &&
+    status < 500 &&
+    (err instanceof FirestoreDocumentSizeError ||
+      err instanceof ImageValidationError ||
+      err instanceof GeminiServiceError)
+  ) {
+    res.status(status).json({ error: err.message });
+    return;
+  }
+
+  if (status >= 400 && status < 500) {
+    console.error('[FloodLens] Unhandled 4xx error:', err);
+    res.status(status).json({ error: 'Invalid request.' });
+    return;
+  }
+
+  console.error('[FloodLens] Uncaught server error:', err);
+  const allowlistedCode =
+    typeof res.locals?.errorCode === 'string' &&
+    ALLOWLISTED_INTERNAL_ERROR_CODES.has(res.locals.errorCode)
+      ? res.locals.errorCode
+      : undefined;
+
+  if (allowlistedCode) {
+    res.status(status).json({
+      error: 'An unexpected server error occurred.',
+      code: allowlistedCode,
+    });
+    return;
+  }
+
+  res.status(status).json({
+    error: 'An unexpected server error occurred.',
+  });
+};
+
+const validateCreateIncidentInput: express.RequestHandler = (req, res, next) => {
+  const body = req.body as Partial<CreateIncidentPayload>;
+  const title = sanitizeString(body.title, 140);
+  const description = sanitizeString(body.description, 2000);
+  const locationName = sanitizeString(body.locationName, 140);
+
+  if (!title || !description || !locationName) {
+    res.status(400).json({ error: 'Title, description, and location name are required.' });
+    return;
+  }
+
+  const hasExplicitCoords =
+    typeof body.latitude === 'number' &&
+    Number.isFinite(body.latitude) &&
+    typeof body.longitude === 'number' &&
+    Number.isFinite(body.longitude);
+
+  const latitude = hasExplicitCoords ? (body.latitude as number) : 45.52;
+  const longitude = hasExplicitCoords ? (body.longitude as number) : -122.67;
+
+  if (latitude < -90 || latitude > 90 || longitude < -180 || longitude > 180) {
+    res
+      .status(400)
+      .json({ error: 'Coordinates must be valid latitude (-90..90) and longitude (-180..180).' });
+    return;
+  }
+
+  let evidenceImageUrl: string | undefined;
+  if (typeof body.evidenceImageDataUrl === 'string' && body.evidenceImageDataUrl.trim().length > 0) {
+    try {
+      const validated = validateAndNormalizeImageDataUrl(body.evidenceImageDataUrl);
+      evidenceImageUrl = validated.normalizedDataUrl;
+    } catch (err) {
+      if (err instanceof ImageValidationError) {
+        res.status(err.statusCode).json({ error: err.message });
+        return;
+      }
+      res.status(400).json({ error: 'Invalid evidence image payload.' });
+      return;
+    }
+  }
+
+  res.locals.validatedCreateIncident = {
+    title,
+    description,
+    locationName,
+    hasExplicitCoords,
+    latitude,
+    longitude,
+    evidenceImageUrl,
+  };
+  next();
+};
+
+const validateReviewInput: express.RequestHandler = (req, res, next) => {
+  const body = req.body as Partial<UpdateReviewPayload>;
+  if (!VALID_REVIEW_STATUSES.includes(body.reviewStatus as ReviewStatus)) {
+    res.status(400).json({ error: 'Invalid review status.' });
+    return;
+  }
+  next();
+};
+
+const validateDuplicateReviewInput: express.RequestHandler = (req, res, next) => {
+  const body = req.body as Partial<DuplicateReviewPayload>;
+  if (body.decision !== 'confirmed_duplicate' && body.decision !== 'not_duplicate') {
+    res.status(400).json({
+      error: 'Invalid duplicate review decision. Must be confirmed_duplicate or not_duplicate.',
+    });
+    return;
+  }
+
+  if (typeof body.reviewerName !== 'string') {
+    res.status(400).json({ error: 'reviewerName is required and must be a string.' });
+    return;
+  }
+  const reviewerName = body.reviewerName.trim();
+  if (reviewerName.length === 0 || reviewerName.length > 100) {
+    res.status(400).json({
+      error: 'reviewerName must be a non-empty string up to 100 characters.',
+    });
+    return;
+  }
+
+  let reviewNote: string | undefined;
+  if (body.reviewNote !== undefined && body.reviewNote !== null) {
+    if (typeof body.reviewNote !== 'string') {
+      res.status(400).json({ error: 'reviewNote must be a string when provided.' });
+      return;
+    }
+    const trimmedNote = body.reviewNote.trim();
+    if (trimmedNote.length > 1000) {
+      res.status(400).json({ error: 'reviewNote must not exceed 1000 characters.' });
+      return;
+    }
+    reviewNote = trimmedNote || undefined;
+  }
+
+  let primaryIncidentId: string | undefined;
+  if (body.decision === 'confirmed_duplicate') {
+    if (typeof body.primaryIncidentId !== 'string' || body.primaryIncidentId.trim().length === 0) {
+      res.status(400).json({
+        error: 'primaryIncidentId is required when decision is confirmed_duplicate.',
+      });
+      return;
+    }
+    primaryIncidentId = body.primaryIncidentId.trim();
+    if (!INCIDENT_ID_REGEX.test(primaryIncidentId)) {
+      res.status(400).json({ error: 'Invalid primaryIncidentId format.' });
+      return;
+    }
+    if (primaryIncidentId === req.params.id) {
+      res.status(400).json({
+        error: 'An incident cannot reference itself as its primary incident.',
+      });
+      return;
+    }
+  } else if (body.primaryIncidentId !== undefined && typeof body.primaryIncidentId !== 'string') {
+    res.status(400).json({ error: 'primaryIncidentId must be a string when provided.' });
+    return;
+  }
+
+  res.locals.validatedDuplicateReview = {
+    decision: body.decision,
+    reviewerName,
+    reviewNote,
+    primaryIncidentId,
+  };
+  next();
+};
+
+const guardResetDemoProduction: express.RequestHandler = (_req, res, next) => {
+  if (process.env.NODE_ENV === 'production') {
+    res.status(403).json({ error: 'Demo dataset reset is disabled in production mode.' });
+    return;
+  }
+  next();
+};
+
 export function createApiApp(customDeps: Partial<ServerDependencies> = {}): express.Express {
   const deps: ServerDependencies = { ...DEFAULT_DEPS, ...customDeps };
   const app = express();
+  const trustProxy =
+    deps.trustProxy !== undefined ? deps.trustProxy : resolveTrustProxySetting();
+  app.set('trust proxy', trustProxy);
   app.use(express.json({ limit: '10mb' }));
+  app.use('/api', validateQueryParams);
 
-  type AsyncRouteHandler = (
-    req: express.Request,
-    res: express.Response,
-    next: express.NextFunction
-  ) => Promise<unknown>;
-
-  const asyncHandler = (fn: AsyncRouteHandler): express.RequestHandler => {
-    return (req, res, next) => {
-      fn(req, res, next).catch(next);
-    };
-  };
+  const readRateLimit = createRateLimitMiddleware(
+    new InMemoryRateLimiter({ ...DEFAULT_RATE_LIMIT_CONFIGS.read, now: deps.rateLimitClock }),
+    DEFAULT_RATE_LIMIT_CONFIGS.read.message
+  );
+  const submitRateLimit = createRateLimitMiddleware(
+    new InMemoryRateLimiter({ ...DEFAULT_RATE_LIMIT_CONFIGS.submit, now: deps.rateLimitClock }),
+    DEFAULT_RATE_LIMIT_CONFIGS.submit.message
+  );
+  const analyzeRateLimit = createRateLimitMiddleware(
+    new InMemoryRateLimiter({ ...DEFAULT_RATE_LIMIT_CONFIGS.analyze, now: deps.rateLimitClock }),
+    DEFAULT_RATE_LIMIT_CONFIGS.analyze.message
+  );
+  const duplicateReviewRateLimit = createRateLimitMiddleware(
+    new InMemoryRateLimiter({
+      ...DEFAULT_RATE_LIMIT_CONFIGS.duplicateReview,
+      now: deps.rateLimitClock,
+    }),
+    DEFAULT_RATE_LIMIT_CONFIGS.duplicateReview.message
+  );
+  const reviewRateLimit = createRateLimitMiddleware(
+    new InMemoryRateLimiter({ ...DEFAULT_RATE_LIMIT_CONFIGS.review, now: deps.rateLimitClock }),
+    DEFAULT_RATE_LIMIT_CONFIGS.review.message
+  );
+  const resetDemoRateLimit = createRateLimitMiddleware(
+    new InMemoryRateLimiter({
+      ...DEFAULT_RATE_LIMIT_CONFIGS.resetDemo,
+      now: deps.rateLimitClock,
+    }),
+    DEFAULT_RATE_LIMIT_CONFIGS.resetDemo.message
+  );
 
   app.get(
     '/api/health',
+    readRateLimit,
     asyncHandler(async (_req, res) => {
       const firestoreCheck = await deps.testFirestoreReadConnection();
       const geminiReady = deps.isGeminiConfigured();
@@ -194,6 +466,7 @@ export function createApiApp(customDeps: Partial<ServerDependencies> = {}): expr
 
   app.get(
     '/api/incidents',
+    readRateLimit,
     asyncHandler(async (_req, res) => {
       const { incidents } = await deps.listIncidents();
       res.json({ incidents });
@@ -202,6 +475,8 @@ export function createApiApp(customDeps: Partial<ServerDependencies> = {}): expr
 
   app.get(
     '/api/incidents/:id',
+    validateIncidentId,
+    readRateLimit,
     asyncHandler(async (req, res) => {
       const found = await deps.getIncidentById(req.params.id);
       if (!found) {
@@ -214,19 +489,31 @@ export function createApiApp(customDeps: Partial<ServerDependencies> = {}): expr
 
   app.post(
     '/api/incidents',
+    validateJsonObjectBody('Invalid incident report payload.'),
+    validateCreateIncidentInput,
+    submitRateLimit,
     asyncHandler(async (req, res) => {
     const body = req.body as Partial<CreateIncidentPayload>;
-    const title = sanitizeString(body.title, 140);
-    const description = sanitizeString(body.description, 2000);
-    const locationName = sanitizeString(body.locationName, 140);
+    const {
+      title,
+      description,
+      locationName,
+      hasExplicitCoords,
+      latitude,
+      longitude,
+      evidenceImageUrl,
+    } = res.locals.validatedCreateIncident as {
+      title: string;
+      description: string;
+      locationName: string;
+      hasExplicitCoords: boolean;
+      latitude: number;
+      longitude: number;
+      evidenceImageUrl?: string;
+    };
     const sector = sanitizeString(body.sector, 80) || 'Field Submission';
     const reportedBy = sanitizeString(body.reportedBy, 80) || 'Field Reporter';
     const evidenceCaption = sanitizeString(body.evidenceCaption, 180);
-
-    if (!title || !description || !locationName) {
-      res.status(400).json({ error: 'Title, description, and location name are required.' });
-      return;
-    }
 
     const severity: SeverityLevel = VALID_SEVERITIES.includes(body.severity as SeverityLevel)
       ? (body.severity as SeverityLevel)
@@ -235,37 +522,6 @@ export function createApiApp(customDeps: Partial<ServerDependencies> = {}): expr
     const category: HazardCategory = VALID_CATEGORIES.includes(body.category as HazardCategory)
       ? (body.category as HazardCategory)
       : 'Road Flooding';
-
-    const hasExplicitCoords =
-      typeof body.latitude === 'number' &&
-      Number.isFinite(body.latitude) &&
-      typeof body.longitude === 'number' &&
-      Number.isFinite(body.longitude);
-
-    const latitude = hasExplicitCoords ? (body.latitude as number) : 45.52;
-    const longitude = hasExplicitCoords ? (body.longitude as number) : -122.67;
-
-    if (latitude < -90 || latitude > 90 || longitude < -180 || longitude > 180) {
-      res
-        .status(400)
-        .json({ error: 'Coordinates must be valid latitude (-90..90) and longitude (-180..180).' });
-      return;
-    }
-
-    let evidenceImageUrl: string | undefined;
-    if (typeof body.evidenceImageDataUrl === 'string' && body.evidenceImageDataUrl.trim().length > 0) {
-      try {
-        const validated = validateAndNormalizeImageDataUrl(body.evidenceImageDataUrl);
-        evidenceImageUrl = validated.normalizedDataUrl;
-      } catch (err) {
-        if (err instanceof ImageValidationError) {
-          res.status(err.statusCode).json({ error: err.message });
-          return;
-        }
-        res.status(400).json({ error: 'Invalid evidence image payload.' });
-        return;
-      }
-    }
 
     const now = new Date().toISOString();
     const id = `FL-RPT-${String(Math.floor(1000 + Math.random() * 9000))}`;
@@ -401,6 +657,10 @@ export function createApiApp(customDeps: Partial<ServerDependencies> = {}): expr
 
   app.patch(
     '/api/incidents/:id/review',
+    validateIncidentId,
+    validateJsonObjectBody('Invalid review payload.'),
+    validateReviewInput,
+    reviewRateLimit,
     asyncHandler(async (req, res) => {
     const current = await deps.getIncidentById(req.params.id);
     if (!current) {
@@ -409,10 +669,6 @@ export function createApiApp(customDeps: Partial<ServerDependencies> = {}): expr
     }
 
     const body = req.body as Partial<UpdateReviewPayload>;
-    if (!VALID_REVIEW_STATUSES.includes(body.reviewStatus as ReviewStatus)) {
-      res.status(400).json({ error: 'Invalid review status.' });
-      return;
-    }
 
     const reviewerName = sanitizeString(body.reviewerName, 80) || 'Operations Reviewer';
     const reviewerNotes = sanitizeString(body.reviewerNotes, 1000);
@@ -455,66 +711,23 @@ export function createApiApp(customDeps: Partial<ServerDependencies> = {}): expr
 
   app.post(
     '/api/incidents/:id/duplicate-review',
+    validateIncidentId,
+    validateJsonObjectBody('Invalid duplicate review payload.'),
+    validateDuplicateReviewInput,
+    duplicateReviewRateLimit,
     asyncHandler(async (req, res) => {
-    const rawBody = req.body;
-    if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
-      res.status(400).json({ error: 'Invalid duplicate review payload.' });
-      return;
-    }
-
-    const body = rawBody as Partial<DuplicateReviewPayload>;
-    if (body.decision !== 'confirmed_duplicate' && body.decision !== 'not_duplicate') {
-      res.status(400).json({
-        error: 'Invalid duplicate review decision. Must be confirmed_duplicate or not_duplicate.',
-      });
-      return;
-    }
-
-    if (typeof body.reviewerName !== 'string') {
-      res.status(400).json({ error: 'reviewerName is required and must be a string.' });
-      return;
-    }
-    const reviewerName = body.reviewerName.trim();
-    if (reviewerName.length === 0 || reviewerName.length > 100) {
-      res.status(400).json({
-        error: 'reviewerName must be a non-empty string up to 100 characters.',
-      });
-      return;
-    }
-
-    let reviewNote: string | undefined;
-    if (body.reviewNote !== undefined && body.reviewNote !== null) {
-      if (typeof body.reviewNote !== 'string') {
-        res.status(400).json({ error: 'reviewNote must be a string when provided.' });
-        return;
-      }
-      const trimmedNote = body.reviewNote.trim();
-      if (trimmedNote.length > 1000) {
-        res.status(400).json({ error: 'reviewNote must not exceed 1000 characters.' });
-        return;
-      }
-      reviewNote = trimmedNote || undefined;
-    }
-
-    let primaryIncidentId: string | undefined;
-    if (body.decision === 'confirmed_duplicate') {
-      if (typeof body.primaryIncidentId !== 'string' || body.primaryIncidentId.trim().length === 0) {
-        res.status(400).json({
-          error: 'primaryIncidentId is required when decision is confirmed_duplicate.',
-        });
-        return;
-      }
-      primaryIncidentId = body.primaryIncidentId.trim();
-      if (primaryIncidentId === req.params.id) {
-        res.status(400).json({
-          error: 'An incident cannot reference itself as its primary incident.',
-        });
-        return;
-      }
-    } else if (body.primaryIncidentId !== undefined && typeof body.primaryIncidentId !== 'string') {
-      res.status(400).json({ error: 'primaryIncidentId must be a string when provided.' });
-      return;
-    }
+    const {
+      decision,
+      reviewerName,
+      reviewNote,
+      primaryIncidentId,
+    } = res.locals.validatedDuplicateReview as {
+      decision: DuplicateReviewPayload['decision'];
+      reviewerName: string;
+      reviewNote?: string;
+      primaryIncidentId?: string;
+    };
+    const body = { decision };
 
     const current = await deps.getIncidentById(req.params.id);
     if (!current) {
@@ -621,15 +834,17 @@ export function createApiApp(customDeps: Partial<ServerDependencies> = {}): expr
         res.status(err.statusCode).json({ error: err.message });
         return;
       }
-      const message = err instanceof Error ? err.message : 'Failed to persist duplicate review.';
-      res.status(500).json({ error: message });
+      throw err;
     }
   })
 );
 
   app.post(
     '/api/incidents/:id/analyze',
+    validateIncidentId,
+    analyzeRateLimit,
     asyncHandler(async (req, res) => {
+      res.locals.errorCode = 'INTERNAL_ERROR';
       const current = await deps.getIncidentById(req.params.id);
       if (!current) {
         res.status(404).json({ error: 'Incident not found' });
@@ -664,36 +879,22 @@ export function createApiApp(customDeps: Partial<ServerDependencies> = {}): expr
           res.status(err.statusCode).json({ error: err.message, code: err.code });
           return;
         }
-        const message = err instanceof Error ? err.message : 'Unexpected analysis error';
-        res.status(500).json({ error: message, code: 'INTERNAL_ERROR' });
+        throw err;
       }
     })
   );
 
   app.post(
     '/api/reset-demo',
+    guardResetDemoProduction,
+    resetDemoRateLimit,
     asyncHandler(async (_req, res) => {
-      if (process.env.NODE_ENV === 'production') {
-        res.status(403).json({ error: 'Demo dataset reset is disabled in production mode.' });
-        return;
-      }
       const result = await deps.resetDemoIncidents();
       res.json({ incidents: result.incidents, persistedTo: result.persistedTo });
     })
   );
 
-  const errorHandler: express.ErrorRequestHandler = (err, _req, res, next) => {
-    if (res.headersSent) {
-      return next(err);
-    }
-    console.error('[FloodLens] Uncaught server error:', err);
-    const status = (err as { statusCode?: number }).statusCode || 500;
-    const message = err instanceof Error ? err.message : 'Internal Server Error';
-    res.status(status).json({
-      error: status === 500 ? 'An unexpected server error occurred.' : message,
-    });
-  };
-  app.use(errorHandler);
+  app.use(apiErrorHandler);
 
   return app;
 }
