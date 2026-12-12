@@ -54,7 +54,7 @@ import {
   verifyFirebaseIdToken,
   type VerifyIdTokenFn,
 } from './server/authMiddleware.ts';
-import { getFirebaseProjectId } from './server/firebaseAdmin.ts';
+import { getFirebaseProjectId, isVercelRuntime } from './server/firebaseAdmin.ts';
 import { createSecurityHeadersMiddleware } from './server/securityHeaders.ts';
 import type {
   AuthenticatedUser,
@@ -473,7 +473,7 @@ const validateCopilotChatInput: express.RequestHandler = (req, res, next) => {
 };
 
 const guardResetDemoProduction: express.RequestHandler = (_req, res, next) => {
-  if (process.env.NODE_ENV === 'production' || process.env.VERCEL_ENV === 'production') {
+  if (process.env.NODE_ENV === 'production' || isVercelRuntime()) {
     res.status(403).json({ error: 'Demo dataset reset is disabled in production mode.' });
     return;
   }
@@ -572,8 +572,7 @@ export function createApiApp(customDeps: Partial<ServerDependencies> = {}): expr
     asyncHandler(async (_req, res) => {
       const firestoreCheck = await deps.testFirestoreReadConnection();
       const geminiReady = deps.isGeminiConfigured();
-      const isProd =
-        process.env.NODE_ENV === 'production' || process.env.VERCEL_ENV === 'production';
+      const isProd = process.env.NODE_ENV === 'production' || isVercelRuntime();
 
       res.json({
         status: 'ok',

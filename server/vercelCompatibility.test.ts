@@ -10,9 +10,16 @@ import {
   FirebaseAdminConfigError,
   isVercelRuntime,
   parseFirebaseServiceAccountJson,
+  resetFirebaseAdminCacheForTests,
   resolveFirebaseAdminInitConfig,
   resolveFirebaseProjectId,
 } from './firebaseAdmin.ts';
+import {
+  FirestoreUnavailableError,
+  getIncidentById,
+  isStrictFirestoreEnvironment,
+  listIncidents,
+} from './incidentRepository.ts';
 import { resolveTrustProxySetting } from './rateLimiter.ts';
 
 const SYNTHETIC_PRIVATE_KEY = [
@@ -275,4 +282,237 @@ test('config: vercel.json, package.json, .env.example, and frontend client satis
   assert.ok(!/https?:\/\/[^\s'"]+\/api\//.test(incidentApiSource));
   assert.ok(!incidentApiSource.includes('GEMINI_KEY_API'));
   assert.ok(!incidentApiSource.includes('FIREBASE_SERVICE_ACCOUNT_JSON'));
+});
+
+function createFailingFirestoreDb(errorMessage = '7 PERMISSION_DENIED: Firestore unavailable'): ReturnType<typeof import('./firebaseAdmin.ts').getFirestoreDb> {
+  return {
+    collection: () => ({
+      orderBy: () => ({
+        limit: () => ({
+          get: async () => {
+            throw new Error(errorMessage);
+          },
+        }),
+      }),
+      doc: () => ({
+        get: async () => {
+          throw new Error(errorMessage);
+        },
+      }),
+    }),
+  } as unknown as ReturnType<typeof import('./firebaseAdmin.ts').getFirestoreDb>;
+}
+
+async function withEnvOverrides(
+  overrides: Record<string, string | undefined>,
+  fn: () => Promise<void>
+): Promise<void> {
+  const previous: Record<string, string | undefined> = {};
+  for (const key of Object.keys(overrides)) {
+    previous[key] = process.env[key];
+    const nextVal = overrides[key];
+    if (nextVal === undefined) {
+      delete process.env[key];
+    } else {
+      process.env[key] = nextVal;
+    }
+  }
+  try {
+    await fn();
+  } finally {
+    for (const [key, prevVal] of Object.entries(previous)) {
+      if (prevVal === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = prevVal;
+      }
+    }
+    resetFirebaseAdminCacheForTests();
+  }
+}
+
+test('regression: Vercel Preview with missing Firebase credentials fails closed with sanitized 503 and hides raw errors in /api/health', async () => {
+  await withEnvOverrides(
+    {
+      VERCEL: '1',
+      VERCEL_ENV: 'preview',
+      NODE_ENV: 'development',
+      FIREBASE_PROJECT_ID: EXPECTED_FIREBASE_PROJECT_ID,
+      FIREBASE_SERVICE_ACCOUNT_JSON: undefined,
+      GOOGLE_APPLICATION_CREDENTIALS: undefined,
+    },
+    async () => {
+      assert.equal(isStrictFirestoreEnvironment(), true);
+      resetFirebaseAdminCacheForTests();
+
+      await assert.rejects(() => listIncidents(), FirestoreUnavailableError);
+      await assert.rejects(() => getIncidentById('FL-DEMO-101'), FirestoreUnavailableError);
+
+      const app = createApiApp({
+        listIncidents: () => listIncidents(),
+        getIncidentById: (id) => getIncidentById(id),
+        testFirestoreReadConnection: async () => ({
+          connected: false,
+          projectId: EXPECTED_FIREBASE_PROJECT_ID,
+          docCountSample: 0,
+          error: 'Missing required FIREBASE_SERVICE_ACCOUNT_JSON secret for Vercel runtime.',
+        }),
+        isGeminiConfigured: () => true,
+      });
+
+      const server = await new Promise<import('node:http').Server>((resolve) => {
+        const s = app.listen(0, '127.0.0.1', () => resolve(s));
+      });
+      try {
+        const { port } = server.address() as AddressInfo;
+        const baseUrl = `http://127.0.0.1:${port}`;
+
+        const listRes = await fetch(`${baseUrl}/api/incidents`);
+        assert.equal(listRes.status, 503);
+        const listBody = (await listRes.json()) as { error: string; code: string };
+        assert.equal(listBody.code, 'FIRESTORE_UNAVAILABLE');
+        assert.match(listBody.error, /temporarily unavailable/i);
+
+        const healthRes = await fetch(`${baseUrl}/api/health`);
+        assert.equal(healthRes.status, 200);
+        const healthText = await healthRes.text();
+        assert.doesNotMatch(healthText, /FIREBASE_SERVICE_ACCOUNT_JSON|JSON fallback/i);
+        const healthBody = JSON.parse(healthText) as {
+          persistenceMode: string;
+          integrations: { firestore: { ready: boolean; mode: string } };
+        };
+        assert.equal(healthBody.persistenceMode, 'Cloud Firestore unavailable');
+        assert.equal(healthBody.integrations.firestore.ready, false);
+        assert.equal(healthBody.integrations.firestore.mode, 'Cloud Firestore unavailable');
+      } finally {
+        await new Promise<void>((resolve, reject) => {
+          server.close((err) => (err ? reject(err) : resolve()));
+        });
+      }
+    }
+  );
+});
+
+test('regression: Vercel Preview with Firestore unavailable disables /tmp fallback and returns sanitized 503', async () => {
+  const previewEnv = {
+    VERCEL: '1',
+    VERCEL_ENV: 'preview',
+    NODE_ENV: 'development',
+  };
+  const failingDb = createFailingFirestoreDb('14 UNAVAILABLE: internal-firestore-endpoint:443');
+
+  assert.equal(isStrictFirestoreEnvironment(previewEnv), true);
+  await assert.rejects(
+    () => listIncidents({ getDb: () => failingDb, env: previewEnv }),
+    FirestoreUnavailableError
+  );
+  await assert.rejects(
+    () => getIncidentById('FL-DEMO-101', { getDb: () => failingDb, env: previewEnv }),
+    FirestoreUnavailableError
+  );
+
+  const app = createApiApp({
+    listIncidents: () => listIncidents({ getDb: () => failingDb, env: previewEnv }),
+    getIncidentById: (id) => getIncidentById(id, { getDb: () => failingDb, env: previewEnv }),
+  });
+  const server = await new Promise<import('node:http').Server>((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  try {
+    const { port } = server.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    for (const urlPath of ['/api/incidents', '/api/incidents/FL-DEMO-101']) {
+      const res = await fetch(`${baseUrl}${urlPath}`);
+      assert.equal(res.status, 503, `Expected 503 for ${urlPath} in Vercel Preview`);
+      const text = await res.text();
+      assert.doesNotMatch(text, /internal-firestore-endpoint|UNAVAILABLE: /i);
+      const parsed = JSON.parse(text) as { code: string; error: string };
+      assert.equal(parsed.code, 'FIRESTORE_UNAVAILABLE');
+    }
+  } finally {
+    await new Promise<void>((resolve, reject) => {
+      server.close((err) => (err ? reject(err) : resolve()));
+    });
+  }
+});
+
+test('regression: Vercel Preview blocks POST /api/reset-demo with HTTP 403 even when NODE_ENV is development', async () => {
+  let resetCalls = 0;
+  await withEnvOverrides(
+    {
+      VERCEL: '1',
+      VERCEL_ENV: 'preview',
+      NODE_ENV: 'development',
+    },
+    async () => {
+      const app = createApiApp({
+        resetDemoIncidents: async () => {
+          resetCalls += 1;
+          return { incidents: [], persistedTo: 'firestore' };
+        },
+      });
+      const server = await new Promise<import('node:http').Server>((resolve) => {
+        const s = app.listen(0, '127.0.0.1', () => resolve(s));
+      });
+      try {
+        const { port } = server.address() as AddressInfo;
+        const res = await fetch(`http://127.0.0.1:${port}/api/reset-demo`, { method: 'POST' });
+        assert.equal(res.status, 403);
+        const body = (await res.json()) as { error: string };
+        assert.match(body.error, /disabled in production/i);
+        assert.equal(resetCalls, 0);
+      } finally {
+        await new Promise<void>((resolve, reject) => {
+          server.close((err) => (err ? reject(err) : resolve()));
+        });
+      }
+    }
+  );
+});
+
+test('regression: Vercel Production blocks POST /api/reset-demo with HTTP 403 without resetting Firestore', async () => {
+  let resetCalls = 0;
+  await withEnvOverrides(
+    {
+      VERCEL: '1',
+      VERCEL_ENV: 'production',
+      NODE_ENV: 'production',
+    },
+    async () => {
+      const app = createApiApp({
+        resetDemoIncidents: async () => {
+          resetCalls += 1;
+          return { incidents: [], persistedTo: 'firestore' };
+        },
+      });
+      const server = await new Promise<import('node:http').Server>((resolve) => {
+        const s = app.listen(0, '127.0.0.1', () => resolve(s));
+      });
+      try {
+        const { port } = server.address() as AddressInfo;
+        const res = await fetch(`http://127.0.0.1:${port}/api/reset-demo`, { method: 'POST' });
+        assert.equal(res.status, 403);
+        const body = (await res.json()) as { error: string };
+        assert.match(body.error, /disabled in production/i);
+        assert.equal(resetCalls, 0);
+      } finally {
+        await new Promise<void>((resolve, reject) => {
+          server.close((err) => (err ? reject(err) : resolve()));
+        });
+      }
+    }
+  );
+});
+
+test('regression: local development fallback outside Vercel remains available when Firestore is unreachable', async () => {
+  const localDevEnv = {
+    NODE_ENV: 'development',
+  };
+  const failingDb = createFailingFirestoreDb('Local offline Firestore check');
+
+  assert.equal(isStrictFirestoreEnvironment(localDevEnv), false);
+  const result = await listIncidents({ getDb: () => failingDb, env: localDevEnv });
+  assert.equal(result.source, 'json_fallback');
+  assert.ok(Array.isArray(result.incidents) && result.incidents.length > 0);
 });

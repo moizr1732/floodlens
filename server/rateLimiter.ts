@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import type express from 'express';
+import { isVercelRuntime } from './firebaseAdmin.ts';
 
 export const INCIDENT_ID_REGEX = /^[A-Za-z0-9_-]{1,64}$/;
 export const MAX_QUERY_PARAMS = 16;
@@ -213,10 +214,10 @@ export function resolveTrustProxySetting(
     return false;
   }
 
-  // On Cloud Run (K_SERVICE) or Vercel (VERCEL), trust exactly 1 reverse-proxy hop.
+  // On Cloud Run (K_SERVICE) or any Vercel runtime (VERCEL / VERCEL_ENV), trust exactly 1 reverse-proxy hop.
   if (
     (env.K_SERVICE && env.K_SERVICE.trim().length > 0) ||
-    (env.VERCEL && env.VERCEL.trim().length > 0)
+    isVercelRuntime(env)
   ) {
     return 1;
   }

@@ -2,7 +2,7 @@
 
 **FloodLens** is an AI-assisted disaster intelligence and emergency coordination web platform built for urban flood monitoring, field evidence intake, duplicate triage, and human-in-the-loop verification.
 
-> **Disclaimer & Deployment Status:** FloodLens is a decision-support and hackathon coordination prototype. It does **not** trigger automated emergency dispatch or external alerting, and its bundled dataset uses synthetic demonstration scenarios. As of this documentation update, the application is verified and configured for single-domain deployment on **Vercel** (as well as local Node.js / Google Cloud Run environments), pending live deployment and Firebase Authorized Domain registration.
+> **Disclaimer & Deployment Status:** FloodLens is a decision-support and hackathon coordination prototype. It does **not** trigger automated emergency dispatch or external alerting, and its bundled dataset uses synthetic demonstration scenarios. FloodLens is configured and verified for single-domain deployment on **Vercel**, pending live deployment testing and Firebase Authorized Domain registration.
 
 ---
 
@@ -53,14 +53,14 @@ FloodLens provides a unified, human-in-the-loop flood intelligence workspace wit
 
 ### Google Technologies
 - **Google Gemini API (`@google/genai`):** Server-side multimodal image/text hazard analysis, pairwise duplicate comparison, and read-only situational Copilot (`gemini-4-hydrogen`).
-- **Firebase Authentication (`firebase` Web SDK + `firebase-admin/auth`):** Client Email/Password and Google popup authentication with server-side ID token verification and revocation checks.
-- **Google Cloud Firestore (`firebase-admin/firestore`):** Authoritative document database (`incidents` collection) accessed server-side via Application Default Credentials (ADC).
-- **Google Cloud Run (Deployment Target):** Stateless Node.js + Express container deployment serving both the API and compiled Vite frontend.
-- **Google AI Studio:** Integrated development, testing, secret management, and Publish workflow environment.
+- **Firebase Authentication (`firebase` Web SDK + `firebase-admin/auth`):** Client Email/Password and Google popup authentication with server-side ID token verification and revocation checks (`floodlens-ea119`).
+- **Google Cloud Firestore (`firebase-admin/firestore`):** Authoritative document database (`incidents` collection) accessed server-side via `FIREBASE_SERVICE_ACCOUNT_JSON` on Vercel and Application Default Credentials (ADC) in compatible local/Google environments.
+- **Google AI Studio:** Development and testing environment used during application engineering.
 
-### Application & Tooling Stack
-- **Frontend:** React 19, TypeScript 5.8, Vite 8, Tailwind CSS v4, Lucide icons, Motion (`motion/react`).
-- **Backend:** Node.js (22.18+ native TypeScript support), Express 4, `dotenv`, `tsx` (for development and test execution).
+### Hosting, Application & Tooling Stack
+- **Deployment Target:** **Vercel** (single-domain full-stack: Vercel Edge CDN serving Vite `dist/` static assets + Vercel Serverless Function `api/index.ts` running Express 4).
+- **Frontend:** React 19, TypeScript 7.0 (`^7.0.2`), Vite 8, Tailwind CSS v4, Lucide icons, Motion (`motion/react`).
+- **Backend:** Node.js `22.x` (`"engines": { "node": "22.x" }`), Express 4, `dotenv`, `tsx` (for local development and test execution).
 - **Testing & Type Safety:** Node built-in test runner (`node:test` + `tsx --test`), TypeScript compiler (`tsc --noEmit`).
 
 ---
@@ -72,29 +72,31 @@ FloodLens provides a unified, human-in-the-loop flood intelligence workspace wit
 |  Browser (React 19 + TypeScript + Vite SPA)                       |
 |  - ErrorBoundary -> AuthProvider -> App                           |
 |  - Firebase Web SDK (Auth: Email/Password & Google Popup)         |
-|  - incidentApi.ts (attaches Bearer ID token on protected calls)   |
-+---------------------------------+---------------------------------+
-                                  | HTTPS / JSON
-                                  v
-+-------------------------------------------------------------------+
-|  Express Backend (server.ts, Port 3000 / process.env.PORT)        |
-|  - Security Headers (server/securityHeaders.ts)                   |
-|  - Per-Route Rate Limiting (server/rateLimiter.ts)                |
-|  - Firebase ID Token & RBAC Auth (server/authMiddleware.ts)       |
-|  - Image Magic-Byte Validation (server/imageValidation.ts)        |
-|  - Deterministic Duplicate Engine (duplicateDetectionService.ts)  |
-|  - Centralized Sanitized Error Handler (apiErrorHandler)          |
-|  - Production Static SPA Hosting (dist/ when NODE_ENV=production) |
-+----------------+----------------------------------+---------------+
-                 |                                  |
-                 v                                  v
-+--------------------------------+  +-------------------------------+
-|  Google Cloud Firestore        |  |  Google Gemini API            |
-|  (firebase-admin, ADC)         |  |  (@google/genai, server-only) |
-|  Collection: incidents         |  |  - Hazard triage              |
-|  (Production: authoritative;   |  |  - Pairwise duplicate check   |
-|   Dev: optional /tmp fallback) |  |  - Read-only Copilot          |
-+--------------------------------+  +-------------------------------+
+|  - incidentApi.ts (same-origin /api/* + Bearer ID token transport)|
++------------------+-------------------------------+----------------+
+                   | Static assets & SPA routes    | /api/* (HTTPS / JSON)
+                   v                               v
++----------------------------------+  +-------------------------------------+
+|  Vercel Edge CDN (dist/)         |  |  Vercel Serverless Function         |
+|  - Vite static bundle & CSS      |  |  api/index.ts -> Express 4          |
+|  - dist/src/assets/images/*      |  |  - Security Headers & HSTS          |
+|  - SPA rewrite -> /index.html    |  |  - Per-Route Rate Limiting          |
+|  - Edge security headers         |  |  - Firebase ID Token & RBAC Auth    |
+|    (vercel.json)                 |  |  - Magic-Byte Image Validation      |
++----------------------------------+  |  - Deterministic Duplicate Engine   |
+                                      |  - Sanitized Error Handler (503/500)|
+                                      +-----------------+-------------------+
+                                                        |
+                                      +-----------------+-------------------+
+                                      |                                     |
+                                      v                                     v
+                     +----------------------------------+  +-------------------------------+
+                     |  Google Cloud Firestore          |  |  Google Gemini API            |
+                     |  (firebase-admin, floodlens-ea119|  |  (@google/genai, server-only) |
+                     |   Service Account JSON on Vercel;|  |  - Hazard triage              |
+                     |   ADC locally)                   |  |  - Pairwise duplicate check   |
+                     |  Collection: incidents           |  |  - Read-only Copilot          |
+                     +----------------------------------+  +-------------------------------+
 ```
 
 ### Key API Endpoints
@@ -110,7 +112,7 @@ FloodLens provides a unified, human-in-the-loop flood intelligence workspace wit
 | `PATCH /api/incidents/:id/review` | `reviewer` or `admin` | 30 / 5m | Update review status and internal reviewer notes |
 | `POST /api/incidents/:id/duplicate-review` | `reviewer` or `admin` | 20 / 5m | Confirm or reject duplicate candidate links |
 | `POST /api/incidents/:id/analyze` | `reviewer` or `admin` | 6 / 5m | Trigger on-demand Gemini multimodal re-analysis |
-| `POST /api/reset-demo` | `reviewer`/`admin` (dev only; **403 in prod**) | 3 / 10m | Restore synthetic demo dataset in non-production |
+| `POST /api/reset-demo` | `reviewer`/`admin` (local dev only; **403 in prod & all Vercel envs**) | 3 / 10m | Restore synthetic demo dataset in local development only |
 
 ### Repository Structure
 
@@ -152,9 +154,9 @@ FloodLens provides a unified, human-in-the-loop flood intelligence workspace wit
 
 - **Server-Side Admin SDK (`server/firebaseAdmin.ts`):** Uses `firebase-admin/app`, `firebase-admin/firestore`, and `firebase-admin/auth`, initialized once per process/serverless function instance and validated against `floodlens-ea119`. Supports `FIREBASE_SERVICE_ACCOUNT_JSON` (for Vercel) and preserves Application Default Credentials (ADC) for compatible local/Google Cloud environments. Fails closed on Vercel if `FIREBASE_SERVICE_ACCOUNT_JSON` is missing or malformed.
 - **Collection Schema (`incidents`):** Stores structured incident documents including location metadata, severity, review status, optional inline optimized JPEG/PNG/WebP evidence (`<= 450 KB` decoded image cap; `<= 920 KB` serialized document limit below Firestore's 1 MiB ceiling), AI analysis, duplicate assessments, and audit logs.
-- **Production vs. Development Persistence (`server/incidentRepository.ts`):**
-  - **Production (`NODE_ENV=production`):** Cloud Firestore is strictly authoritative. Ephemeral `/tmp` fallback and automatic empty-collection seeding are disabled; Firestore outages return a sanitized HTTP `503` (`FIRESTORE_UNAVAILABLE`).
-  - **Development / Local:** Falls back to `/tmp/floodlens-incidents.json` if Firestore credentials are unavailable locally.
+- **Production & Vercel vs. Local Persistence (`server/incidentRepository.ts`):**
+  - **Production (`NODE_ENV=production`) & Every Vercel Environment (`VERCEL` / `VERCEL_ENV`, including Preview):** Cloud Firestore is strictly authoritative. Ephemeral `/tmp` fallback and automatic empty-collection seeding are disabled; Firestore outages or missing/invalid credentials return a sanitized HTTP `503` (`FIRESTORE_UNAVAILABLE`).
+  - **Local Development (outside Vercel):** Falls back to `/tmp/floodlens-incidents.json` if Firestore credentials are unavailable locally.
 
 ---
 
@@ -187,11 +189,11 @@ FloodLens uses Firebase Authentication with strict server-side authorization:
 ## Data Privacy & Security Measures
 
 - **Public Data Redaction:** Unauthenticated and `citizen` calls to `GET /api/incidents` and `GET /api/incidents/:id` strip `reviewerNotes`, internal `auditLog`, Firebase UIDs (`submittedByUid`, `reviewedByUid`), and duplicate-review internal notes/names/UIDs.
-- **HTTP Security Headers (`server/securityHeaders.ts`):** Disables `X-Powered-By` and sets `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin`, `Permissions-Policy`, and HTTPS-only `Strict-Transport-Security` in production behind trusted Cloud Run proxies.
-- **Per-Route Rate Limiting & Input Validation (`server/rateLimiter.ts`):** Enforces independent sliding-window limits per route bucket, hashes client identifiers, bounds Express `trust proxy` to 1 hop on Cloud Run (`K_SERVICE`), and rejects malformed IDs, non-object JSON bodies, and excessive query parameters before quota consumption.
+- **HTTP Security Headers (`server/securityHeaders.ts` & `vercel.json`):** Disables `X-Powered-By` and sets `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin`, `Permissions-Policy`, and HTTPS-only `Strict-Transport-Security` behind trusted reverse proxies in production and Vercel environments. `vercel.json` mirrors the baseline headers on CDN-served static frontend responses.
+- **Per-Route Rate Limiting & Input Validation (`server/rateLimiter.ts`):** Enforces independent fixed-window limits per route bucket, hashes client identifiers, bounds Express `trust proxy` to 1 hop on Vercel (`VERCEL`/`VERCEL_ENV`) or compatible managed proxies, and rejects malformed IDs, non-object JSON bodies, and excessive query parameters before quota consumption.
 - **Image Upload Safety (`server/imageValidation.ts`):** Validates raw magic bytes for JPEG, PNG, and WebP, enforces the 450 KB decoded ceiling, and guards against oversized Firestore documents.
-- **Production Demo Guard:** `POST /api/reset-demo` returns HTTP `403` whenever `NODE_ENV=production`, even for admins.
-- **Secret Isolation:** Gemini keys stay strictly server-side (`GEMINI_KEY_API` / `GEMINI_API_KEY`); only public Firebase Web App configuration uses `VITE_*`.
+- **Production & Vercel Demo Guard:** `POST /api/reset-demo` returns HTTP `403` in `NODE_ENV=production` and in **every Vercel environment (Production and Preview)**, even for admins.
+- **Secret Isolation:** Gemini keys (`GEMINI_KEY_API`) and Firebase service-account JSON (`FIREBASE_SERVICE_ACCOUNT_JSON`) stay strictly server-side; only public Firebase Web App configuration uses `VITE_*`.
 
 ---
 
@@ -230,9 +232,9 @@ All variable names are documented in `.env.example`. Replace placeholders with y
 | `VITE_FIREBASE_AUTH_DOMAIN` | Public build-time | Yes | Firebase Auth domain (e.g. `<project-id>.firebaseapp.com`) |
 | `VITE_FIREBASE_PROJECT_ID` | Public build-time | Yes | Firebase project ID matching `FIREBASE_PROJECT_ID` (`floodlens-ea119`) |
 | `VITE_FIREBASE_APP_ID` | Public build-time | Yes | Firebase Web App ID |
-| `PORT` | Server | Optional | Listening port for local/Cloud Run server (defaults to `3000`) |
+| `PORT` | Server | Optional | Listening port for local standalone Express server (defaults to `3000`) |
 
-> **Important:** Never put `GEMINI_KEY_API` in any `VITE_*` variable, and never commit `.env` files or service-account JSON keys.
+> **Important:** Never put `GEMINI_KEY_API` or `FIREBASE_SERVICE_ACCOUNT_JSON` in any `VITE_*` variable, and never commit `.env` files or service-account JSON keys.
 
 ---
 
@@ -248,13 +250,13 @@ npm run lint
 # Build production Vite frontend bundle into dist/
 npm run build
 
-# Start production Express server serving dist/ + API (requires Node 22.18+)
+# Start local standalone production Express server serving dist/ + API (requires Node 22.18+)
 npm start
 
 # Run frontend authentication & ErrorBoundary tests (20 tests)
 npx tsx --test src/components/AuthModal.test.tsx src/contexts/AuthContext.test.tsx src/components/ErrorBoundary.test.tsx
 
-# Run complete backend test suite (82 tests)
+# Run complete backend & Vercel compatibility test suite (93 tests)
 GEMINI_API_KEY="" GEMINI_KEY_API="" npx tsx --test server/*.test.ts
 ```
 
@@ -279,14 +281,14 @@ FloodLens is configured via `vercel.json` and `api/index.ts` for single-domain d
 FloodLens includes 7 clearly labeled synthetic demonstration incidents (`FL-DEMO-101` through `FL-DEMO-107`, defined in `server/demoData.ts`) representing urban flood scenarios across simulated basin sectors (`North Basin (DEMO)`, `Central Channel (DEMO)`, etc.):
 - Every bundled demo record carries `isDemo: true` and uses synthetic local demo imagery stored under `src/assets/images/`.
 - No real emergency reports, personal citizen data, or live municipal dispatch feeds are used.
-- In non-production environments, verified reviewers/admins can reset demo records via `POST /api/reset-demo`. In production (`NODE_ENV=production`), `POST /api/reset-demo` is strictly blocked with HTTP `403`.
+- In local non-production environments outside Vercel, verified reviewers/admins can reset demo records via `POST /api/reset-demo`. In production (`NODE_ENV=production`) and in every Vercel environment (Production and Preview), `POST /api/reset-demo` is strictly blocked with HTTP `403`.
 
 ---
 
 ## Project Limitations & Future Improvements
 
 ### Current Limitations
-- **In-Memory Rate Limiting:** Rate-limit counters (`server/rateLimiter.ts`) are stored in process memory per server instance rather than a distributed store (e.g., Redis/Memorystore).
+- **In-Memory Rate Limiting:** Rate-limit counters (`server/rateLimiter.ts`) are stored in process memory per serverless/server instance rather than a distributed store (e.g., Redis/Upstash).
 - **Inline Image Storage Ceiling:** Evidence images are stored as optimized inline data URLs inside Firestore documents (`<= 450 KB` decoded image limit / `<= 920 KB` serialized document limit) rather than Cloud Storage buckets.
 - **Basin Map Grid:** The interactive map currently uses a coordinate-plotted basin grid (`LiveIncidentsPage`) rather than live Google Maps Platform tiles.
 - **Content-Security-Policy (CSP):** Baseline security headers are active, while a strict CSP header is intentionally deferred until third-party auth/map script compatibility is finalized.
@@ -296,7 +298,7 @@ FloodLens includes 7 clearly labeled synthetic demonstration incidents (`FL-DEMO
 ### Future Improvements
 - Migrate evidence photo storage to Google Cloud Storage with signed URLs and automated thumbnailing.
 - Integrate Google Maps Platform with live hydrological gauge overlays and rainfall radar layers.
-- Move rate-limiting state to a shared distributed store for multi-instance Cloud Run autoscaling.
+- Move rate-limiting state to a shared distributed store for multi-instance serverless scaling on Vercel.
 - Add an authenticated admin panel for managing reviewer claims and viewing aggregated audit trails.
 - Finalize and enable a strict Content-Security-Policy (CSP) header.
 

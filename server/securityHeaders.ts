@@ -1,4 +1,5 @@
 import type express from 'express';
+import { isVercelRuntime } from './firebaseAdmin.ts';
 
 export const SECURITY_HEADER_VALUES = {
   xContentTypeOptions: 'nosniff',
@@ -40,7 +41,7 @@ export function createSecurityHeadersMiddleware(
 ): express.RequestHandler {
   const isProduction =
     options.isProduction ??
-    (() => process.env.NODE_ENV === 'production' || process.env.VERCEL_ENV === 'production');
+    (() => process.env.NODE_ENV === 'production' || isVercelRuntime());
 
   return (req, res, next) => {
     res.setHeader('X-Content-Type-Options', SECURITY_HEADER_VALUES.xContentTypeOptions);
