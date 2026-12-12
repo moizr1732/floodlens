@@ -28,6 +28,7 @@ import {
 } from './server/imageValidation.ts';
 import {
   FirestoreDocumentSizeError,
+  FirestoreUnavailableError,
   getIncidentById,
   getSerializedDocBytes,
   listIncidents,
@@ -45,7 +46,15 @@ import {
   validateJsonObjectBody,
   validateQueryParams,
 } from './server/rateLimiter.ts';
-import { createAuthMiddlewares, type VerifyIdTokenFn } from './server/authMiddleware.ts';
+import {
+  createAuthMiddlewares,
+  extractBearerToken,
+  parseReviewerAllowlist,
+  resolveUserRole,
+  verifyFirebaseIdToken,
+  type VerifyIdTokenFn,
+} from './server/authMiddleware.ts';
+import { getFirebaseProjectId } from './server/firebaseAdmin.ts';
 import { createSecurityHeadersMiddleware } from './server/securityHeaders.ts';
 import type {
   AuthenticatedUser,
@@ -162,6 +171,38 @@ function sanitizeAssessmentForSubmission(assessment: DuplicateAssessment): Dupli
   };
 }
 
+/**
+ * Strips internal reviewer notes, audit trail logs, and private user identifiers (Firebase UIDs)
+ * before serving incidents on public unauthenticated or citizen GET endpoints.
+ */
+export function sanitizePublicIncident(incident: Incident): Incident {
+  const {
+    reviewerNotes: _reviewerNotes,
+    submittedByUid: _submittedByUid,
+    reviewedByUid: _reviewedByUid,
+    auditLog: _auditLog,
+    duplicateAssessment,
+    ...publicBase
+  } = incident;
+
+  let sanitizedDuplicateAssessment: DuplicateAssessment | undefined;
+  if (duplicateAssessment) {
+    const {
+      reviewedBy: _reviewedBy,
+      reviewedByUid: _dupReviewedByUid,
+      reviewNote: _reviewNote,
+      ...publicDup
+    } = duplicateAssessment;
+    sanitizedDuplicateAssessment = publicDup;
+  }
+
+  return {
+    ...publicBase,
+    ...(sanitizedDuplicateAssessment ? { duplicateAssessment: sanitizedDuplicateAssessment } : {}),
+    auditLog: [],
+  };
+}
+
 export type AsyncRouteHandler = (
   req: express.Request,
   res: express.Response,
@@ -230,6 +271,14 @@ export const apiErrorHandler: express.ErrorRequestHandler = (err, _req, res, nex
       err instanceof GeminiServiceError)
   ) {
     res.status(status).json({ error: err.message });
+    return;
+  }
+
+  if (err instanceof FirestoreUnavailableError) {
+    res.status(err.statusCode).json({
+      error: err.message,
+      code: err.code,
+    });
     return;
   }
 
@@ -486,31 +535,69 @@ export function createApiApp(customDeps: Partial<ServerDependencies> = {}): expr
     reviewerAllowlistEmails: deps.reviewerAllowlistEmails,
   });
 
+  const isRequestFromVerifiedReviewer = async (req: express.Request): Promise<boolean> => {
+    const token = extractBearerToken(req.headers.authorization);
+    if (!token) {
+      return false;
+    }
+    try {
+      const verifyFn = deps.verifyIdToken ?? verifyFirebaseIdToken;
+      const decoded = await verifyFn(token, true);
+      const expectedProject = deps.expectedProjectId?.trim() || getFirebaseProjectId();
+      if (
+        !decoded ||
+        typeof decoded !== 'object' ||
+        typeof decoded.uid !== 'string' ||
+        decoded.uid.trim().length === 0 ||
+        decoded.aud !== expectedProject ||
+        (decoded.iss !== undefined &&
+          decoded.iss !== `https://securetoken.google.com/${expectedProject}`)
+      ) {
+        return false;
+      }
+      const allowlist =
+        deps.reviewerAllowlistEmails !== undefined
+          ? parseReviewerAllowlist(deps.reviewerAllowlistEmails)
+          : parseReviewerAllowlist(process.env.REVIEWER_ALLOWLIST_EMAILS);
+      const role = resolveUserRole(decoded, allowlist);
+      return role === 'reviewer' || role === 'admin';
+    } catch {
+      return false;
+    }
+  };
+
   app.get(
     '/api/health',
     readRateLimit,
     asyncHandler(async (_req, res) => {
       const firestoreCheck = await deps.testFirestoreReadConnection();
       const geminiReady = deps.isGeminiConfigured();
+      const isProd = process.env.NODE_ENV === 'production';
 
       res.json({
         status: 'ok',
         geminiConfigured: geminiReady,
         persistenceMode: firestoreCheck.connected
-          ? `Cloud Firestore (${firestoreCheck.projectId} · default) + JSON fallback`
-          : 'Local JSON fallback (Firestore unavailable)',
+          ? isProd
+            ? `Cloud Firestore (${firestoreCheck.projectId} · default)`
+            : `Cloud Firestore (${firestoreCheck.projectId} · default) + JSON fallback`
+          : isProd
+            ? 'Cloud Firestore unavailable'
+            : 'Local JSON fallback (Firestore unavailable)',
         integrations: {
           gemini: {
             ready: geminiReady,
             mode: geminiReady
               ? 'Server-side Gemini API active'
-              : 'Requires GEMINI_API_KEY in Secrets',
+              : 'Requires GEMINI_KEY_API or GEMINI_API_KEY in Secrets',
           },
           firestore: {
             ready: firestoreCheck.connected,
             mode: firestoreCheck.connected
               ? `Cloud Firestore active (${firestoreCheck.projectId} · default)`
-              : `Fallback JSON active (${firestoreCheck.error || 'connection check failed'})`,
+              : isProd
+                ? 'Cloud Firestore unavailable'
+                : `Fallback JSON active (${firestoreCheck.error || 'connection check failed'})`,
           },
           storage: {
             ready: false,
@@ -528,9 +615,14 @@ export function createApiApp(customDeps: Partial<ServerDependencies> = {}): expr
   app.get(
     '/api/incidents',
     readRateLimit,
-    asyncHandler(async (_req, res) => {
-      const { incidents } = await deps.listIncidents();
-      res.json({ incidents });
+    asyncHandler(async (req, res) => {
+      const [{ incidents }, isReviewer] = await Promise.all([
+        deps.listIncidents(),
+        isRequestFromVerifiedReviewer(req),
+      ]);
+      res.json({
+        incidents: isReviewer ? incidents : incidents.map(sanitizePublicIncident),
+      });
     })
   );
 
@@ -539,12 +631,15 @@ export function createApiApp(customDeps: Partial<ServerDependencies> = {}): expr
     validateIncidentId,
     readRateLimit,
     asyncHandler(async (req, res) => {
-      const found = await deps.getIncidentById(req.params.id);
+      const [found, isReviewer] = await Promise.all([
+        deps.getIncidentById(req.params.id),
+        isRequestFromVerifiedReviewer(req),
+      ]);
       if (!found) {
         res.status(404).json({ error: 'Incident not found' });
         return;
       }
-      res.json({ incident: found });
+      res.json({ incident: isReviewer ? found : sanitizePublicIncident(found) });
     })
   );
 

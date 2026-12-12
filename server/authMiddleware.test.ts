@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import type { AddressInfo } from 'node:net';
 import test from 'node:test';
-import { createApiApp, type ServerDependencies } from '../server.ts';
+import { createApiApp, sanitizePublicIncident, type ServerDependencies } from '../server.ts';
+import { FirestoreUnavailableError } from './incidentRepository.ts';
 import {
   AUTH_INVALID_TOKEN_ERROR,
   AUTH_REQUIRED_ERROR,
@@ -633,3 +634,162 @@ test('integration: POST /api/reset-demo remains blocked with 403 in production e
     process.env.NODE_ENV = prevEnv;
   }
 });
+
+test('unit: sanitizePublicIncident strips reviewerNotes, UIDs, auditLog, and duplicate review metadata', () => {
+  const full = makeIncident({
+    reviewerNotes: 'Internal ops note: coordinate with station 4.',
+    submittedByUid: 'uid-citizen-secret',
+    reviewedByUid: 'uid-reviewer-secret',
+    auditLog: [
+      {
+        id: 'audit-1',
+        timestamp: '2026-12-10T10:05:00.000Z',
+        actor: 'Ops Lead (ops@floodlens.org)',
+        action: 'Verified',
+        note: 'Private reviewer note details.',
+      },
+    ],
+    duplicateAssessment: {
+      status: 'confirmed_duplicate',
+      candidates: [],
+      lastCheckedAt: '2026-12-10T10:01:00.000Z',
+      aiComparisonStatus: 'completed',
+      primaryIncidentId: 'FL-DEMO-100',
+      reviewedBy: 'Ops Lead',
+      reviewedByUid: 'uid-reviewer-secret',
+      reviewedAt: '2026-12-10T10:06:00.000Z',
+      reviewNote: 'Internal duplicate triage note.',
+    },
+  });
+
+  const sanitized = sanitizePublicIncident(full);
+  assert.equal(sanitized.id, full.id);
+  assert.equal(sanitized.title, full.title);
+  assert.equal(sanitized.reviewerNotes, undefined);
+  assert.equal(sanitized.submittedByUid, undefined);
+  assert.equal(sanitized.reviewedByUid, undefined);
+  assert.deepEqual(sanitized.auditLog, []);
+  assert.equal(sanitized.duplicateAssessment?.status, 'confirmed_duplicate');
+  assert.equal(sanitized.duplicateAssessment?.primaryIncidentId, 'FL-DEMO-100');
+  assert.equal(sanitized.duplicateAssessment?.reviewedBy, undefined);
+  assert.equal(sanitized.duplicateAssessment?.reviewedByUid, undefined);
+  assert.equal(sanitized.duplicateAssessment?.reviewNote, undefined);
+});
+
+test('integration: public and citizen GET incident endpoints redact internal fields while verified reviewers receive full records', async () => {
+  const sensitiveIncident = makeIncident({
+    reviewerNotes: 'Confidential internal review memo.',
+    submittedByUid: 'uid-citizen-private',
+    reviewedByUid: 'uid-reviewer-private',
+    auditLog: [
+      {
+        id: 'audit-priv-1',
+        timestamp: '2026-12-10T10:10:00.000Z',
+        actor: 'Reviewer Jane',
+        action: 'Status updated',
+        note: 'Internal triage escalation.',
+      },
+    ],
+    duplicateAssessment: {
+      status: 'possible_duplicate',
+      candidates: [],
+      lastCheckedAt: '2026-12-10T10:01:00.000Z',
+      aiComparisonStatus: 'not_needed',
+      reviewedBy: 'Reviewer Jane',
+      reviewedByUid: 'uid-reviewer-private',
+      reviewNote: 'Private duplicate note.',
+    },
+  });
+
+  await withAuthTestServer(
+    {
+      listIncidents: async () => ({
+        incidents: [sensitiveIncident],
+        source: 'firestore',
+      }),
+      getIncidentById: async (id) => (id === sensitiveIncident.id ? sensitiveIncident : null),
+    },
+    async (baseUrl) => {
+      // Public unauthenticated GET /api/incidents & GET /api/incidents/:id
+      const publicHeaderSets: Record<string, string>[] = [
+        {},
+        { Authorization: 'Bearer citizen-token' },
+        { Authorization: 'Bearer invalid-token' },
+      ];
+      for (const headers of publicHeaderSets) {
+        const listRes = await fetch(`${baseUrl}/api/incidents`, { headers });
+        assert.equal(listRes.status, 200);
+        const listText = await listRes.text();
+        assert.doesNotMatch(
+          listText,
+          /Confidential internal review memo|uid-citizen-private|uid-reviewer-private|Internal triage escalation|Private duplicate note/i
+        );
+        const listData = JSON.parse(listText) as { incidents: Incident[] };
+        assert.equal(listData.incidents[0].reviewerNotes, undefined);
+        assert.deepEqual(listData.incidents[0].auditLog, []);
+
+        const detailRes = await fetch(`${baseUrl}/api/incidents/${sensitiveIncident.id}`, {
+          headers,
+        });
+        assert.equal(detailRes.status, 200);
+        const detailText = await detailRes.text();
+        assert.doesNotMatch(
+          detailText,
+          /Confidential internal review memo|uid-citizen-private|uid-reviewer-private|Internal triage escalation|Private duplicate note/i
+        );
+      }
+
+      // Verified reviewer receives full internal metadata
+      const reviewerRes = await fetch(`${baseUrl}/api/incidents/${sensitiveIncident.id}`, {
+        headers: { Authorization: 'Bearer reviewer-claim-token' },
+      });
+      assert.equal(reviewerRes.status, 200);
+      const reviewerData = (await reviewerRes.json()) as { incident: Incident };
+      assert.equal(reviewerData.incident.reviewerNotes, 'Confidential internal review memo.');
+      assert.equal(reviewerData.incident.auditLog.length, 1);
+      assert.equal(reviewerData.incident.reviewedByUid, 'uid-reviewer-private');
+    }
+  );
+});
+
+test('integration: production mode fails closed with sanitized 503 on Firestore outage and hides raw errors in /api/health', async () => {
+  const prevEnv = process.env.NODE_ENV;
+  process.env.NODE_ENV = 'production';
+  try {
+    await withAuthTestServer(
+      {
+        listIncidents: async () => {
+          throw new FirestoreUnavailableError();
+        },
+        testFirestoreReadConnection: async () => ({
+          connected: false,
+          projectId: TEST_PROJECT_ID,
+          docCountSample: 0,
+          error: '7 PERMISSION_DENIED: internal-sa@project.iam.gserviceaccount.com',
+        }),
+      },
+      async (baseUrl) => {
+        const listRes = await fetch(`${baseUrl}/api/incidents`);
+        assert.equal(listRes.status, 503);
+        const listBody = (await listRes.json()) as { error: string; code?: string };
+        assert.equal(listBody.code, 'FIRESTORE_UNAVAILABLE');
+        assert.match(listBody.error, /temporarily unavailable/i);
+
+        const healthRes = await fetch(`${baseUrl}/api/health`);
+        assert.equal(healthRes.status, 200);
+        const healthText = await healthRes.text();
+        assert.doesNotMatch(healthText, /PERMISSION_DENIED|gserviceaccount|JSON fallback/i);
+        const healthData = JSON.parse(healthText) as {
+          persistenceMode: string;
+          integrations: { firestore: { ready: boolean; mode: string } };
+        };
+        assert.equal(healthData.integrations.firestore.ready, false);
+        assert.equal(healthData.integrations.firestore.mode, 'Cloud Firestore unavailable');
+        assert.equal(healthData.persistenceMode, 'Cloud Firestore unavailable');
+      }
+    );
+  } finally {
+    process.env.NODE_ENV = prevEnv;
+  }
+});
+

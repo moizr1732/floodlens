@@ -59,6 +59,22 @@ export class FirestoreDocumentSizeError extends Error {
   }
 }
 
+export class FirestoreUnavailableError extends Error {
+  statusCode: number;
+  code: string;
+
+  constructor(message = 'Database service is temporarily unavailable. Please try again shortly.') {
+    super(message);
+    this.name = 'FirestoreUnavailableError';
+    this.statusCode = 503;
+    this.code = 'FIRESTORE_UNAVAILABLE';
+  }
+}
+
+function isProductionMode(): boolean {
+  return process.env.NODE_ENV === 'production';
+}
+
 export function prepareFirestoreDoc(incident: Incident): Record<string, unknown> {
   const clean = stripUndefined(incident);
   const byteSize = getSerializedDocBytes(clean);
@@ -73,12 +89,16 @@ export async function listIncidents(): Promise<{
   source: 'firestore' | 'json_fallback';
   error?: string;
 }> {
+  const isProd = isProductionMode();
   try {
     const db = getFirestoreDb();
     const colRef = db.collection(COLLECTION_NAME);
     const snapshot = await colRef.orderBy('reportedAt', 'desc').limit(100).get();
 
     if (snapshot.empty) {
+      if (isProd) {
+        return { incidents: [], source: 'firestore' };
+      }
       const seeded = createDemoIncidents();
       const batch = db.batch();
       for (const item of seeded) {
@@ -91,11 +111,23 @@ export async function listIncidents(): Promise<{
 
     const docs = snapshot.docs.map((doc) => doc.data() as Incident);
     const sorted = sortNewestFirst(docs);
-    writeLocalFallback(sorted);
+    if (!isProd) {
+      writeLocalFallback(sorted);
+    }
     return { incidents: sorted, source: 'firestore' };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    console.error(`[FloodLens] Firestore read failed, serving JSON fallback (${getFirebaseProjectId()}):`, message);
+    if (isProd) {
+      console.error(
+        `[FloodLens] Production Firestore read failed (${getFirebaseProjectId()}):`,
+        message
+      );
+      throw new FirestoreUnavailableError();
+    }
+    console.error(
+      `[FloodLens] Firestore read failed, serving JSON fallback (${getFirebaseProjectId()}):`,
+      message
+    );
     return {
       incidents: sortNewestFirst(readLocalFallback()),
       source: 'json_fallback',
@@ -105,15 +137,22 @@ export async function listIncidents(): Promise<{
 }
 
 export async function getIncidentById(id: string): Promise<Incident | null> {
+  const isProd = isProductionMode();
   try {
     const db = getFirestoreDb();
     const docSnap = await db.collection(COLLECTION_NAME).doc(id).get();
     if (docSnap.exists) {
       return docSnap.data() as Incident;
     }
+    if (isProd) {
+      return null;
+    }
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     console.error(`[FloodLens] Firestore getIncidentById failed for ${id}:`, message);
+    if (isProd) {
+      throw new FirestoreUnavailableError();
+    }
   }
   const local = readLocalFallback();
   return local.find((item) => item.id === id) ?? null;
@@ -123,38 +162,11 @@ export async function saveNewIncident(incident: Incident): Promise<{
   incident: Incident;
   persistedTo: 'firestore' | 'json_fallback';
 }> {
+  const isProd = isProductionMode();
   const firestoreDoc = prepareFirestoreDoc(incident);
 
-  // Always update local JSON mirror
-  const local = readLocalFallback().filter((item) => item.id !== incident.id);
-  writeLocalFallback(sortNewestFirst([incident, ...local]));
-
-  try {
-    const db = getFirestoreDb();
-    await db.collection(COLLECTION_NAME).doc(incident.id).set(firestoreDoc);
-    return { incident, persistedTo: 'firestore' };
-  } catch (err) {
-    if (err instanceof FirestoreDocumentSizeError) {
-      throw err;
-    }
-    const message = err instanceof Error ? err.message : String(err);
-    console.error(`[FloodLens] Firestore saveNewIncident failed for ${incident.id}:`, message);
-    return { incident, persistedTo: 'json_fallback' };
-  }
-}
-
-export async function updateIncidentRecord(incident: Incident): Promise<{
-  incident: Incident;
-  persistedTo: 'firestore' | 'json_fallback';
-}> {
-  const firestoreDoc = prepareFirestoreDoc(incident);
-
-  const local = readLocalFallback();
-  const idx = local.findIndex((item) => item.id === incident.id);
-  if (idx >= 0) {
-    local[idx] = incident;
-    writeLocalFallback(sortNewestFirst(local));
-  } else {
+  if (!isProd) {
+    const local = readLocalFallback().filter((item) => item.id !== incident.id);
     writeLocalFallback(sortNewestFirst([incident, ...local]));
   }
 
@@ -167,7 +179,45 @@ export async function updateIncidentRecord(incident: Incident): Promise<{
       throw err;
     }
     const message = err instanceof Error ? err.message : String(err);
+    console.error(`[FloodLens] Firestore saveNewIncident failed for ${incident.id}:`, message);
+    if (isProd) {
+      throw new FirestoreUnavailableError();
+    }
+    return { incident, persistedTo: 'json_fallback' };
+  }
+}
+
+export async function updateIncidentRecord(incident: Incident): Promise<{
+  incident: Incident;
+  persistedTo: 'firestore' | 'json_fallback';
+}> {
+  const isProd = isProductionMode();
+  const firestoreDoc = prepareFirestoreDoc(incident);
+
+  if (!isProd) {
+    const local = readLocalFallback();
+    const idx = local.findIndex((item) => item.id === incident.id);
+    if (idx >= 0) {
+      local[idx] = incident;
+      writeLocalFallback(sortNewestFirst(local));
+    } else {
+      writeLocalFallback(sortNewestFirst([incident, ...local]));
+    }
+  }
+
+  try {
+    const db = getFirestoreDb();
+    await db.collection(COLLECTION_NAME).doc(incident.id).set(firestoreDoc);
+    return { incident, persistedTo: 'firestore' };
+  } catch (err) {
+    if (err instanceof FirestoreDocumentSizeError) {
+      throw err;
+    }
+    const message = err instanceof Error ? err.message : String(err);
     console.error(`[FloodLens] Firestore updateIncidentRecord failed for ${incident.id}:`, message);
+    if (isProd) {
+      throw new FirestoreUnavailableError();
+    }
     return { incident, persistedTo: 'json_fallback' };
   }
 }
@@ -176,8 +226,11 @@ export async function resetDemoIncidents(): Promise<{
   incidents: Incident[];
   persistedTo: 'firestore' | 'json_fallback';
 }> {
+  const isProd = isProductionMode();
   const seeded = sortNewestFirst(createDemoIncidents());
-  writeLocalFallback(seeded);
+  if (!isProd) {
+    writeLocalFallback(seeded);
+  }
 
   try {
     const db = getFirestoreDb();
@@ -195,6 +248,9 @@ export async function resetDemoIncidents(): Promise<{
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     console.error('[FloodLens] Firestore resetDemoIncidents failed:', message);
+    if (isProd) {
+      throw new FirestoreUnavailableError();
+    }
     return { incidents: seeded, persistedTo: 'json_fallback' };
   }
 }
