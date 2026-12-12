@@ -473,7 +473,7 @@ const validateCopilotChatInput: express.RequestHandler = (req, res, next) => {
 };
 
 const guardResetDemoProduction: express.RequestHandler = (_req, res, next) => {
-  if (process.env.NODE_ENV === 'production') {
+  if (process.env.NODE_ENV === 'production' || process.env.VERCEL_ENV === 'production') {
     res.status(403).json({ error: 'Demo dataset reset is disabled in production mode.' });
     return;
   }
@@ -572,7 +572,8 @@ export function createApiApp(customDeps: Partial<ServerDependencies> = {}): expr
     asyncHandler(async (_req, res) => {
       const firestoreCheck = await deps.testFirestoreReadConnection();
       const geminiReady = deps.isGeminiConfigured();
-      const isProd = process.env.NODE_ENV === 'production';
+      const isProd =
+        process.env.NODE_ENV === 'production' || process.env.VERCEL_ENV === 'production';
 
       res.json({
         status: 'ok',

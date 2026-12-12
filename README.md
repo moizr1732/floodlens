@@ -2,7 +2,7 @@
 
 **FloodLens** is an AI-assisted disaster intelligence and emergency coordination web platform built for urban flood monitoring, field evidence intake, duplicate triage, and human-in-the-loop verification.
 
-> **Disclaimer & Deployment Status:** FloodLens is a decision-support and hackathon coordination prototype. It does **not** trigger automated emergency dispatch or external alerting, and its bundled dataset uses synthetic demonstration scenarios. As of this documentation update, the application is verified and production-ready for Google Cloud Run deployment, pending final Publish confirmation, billing/IAM verification, and Firebase Authorized Domain registration.
+> **Disclaimer & Deployment Status:** FloodLens is a decision-support and hackathon coordination prototype. It does **not** trigger automated emergency dispatch or external alerting, and its bundled dataset uses synthetic demonstration scenarios. As of this documentation update, the application is verified and configured for single-domain deployment on **Vercel** (as well as local Node.js / Google Cloud Run environments), pending live deployment and Firebase Authorized Domain registration.
 
 ---
 
@@ -116,18 +116,20 @@ FloodLens provides a unified, human-in-the-loop flood intelligence workspace wit
 
 ```text
 .
-├── server.ts                          # Express app factory, API routes, error handler, Vite/dist hosting
+├── api/
+│   └── index.ts                       # Vercel Serverless Function entry point exporting Express API app
+├── server.ts                          # Express app factory, API routes, error handler, local Vite/dist server
 ├── server/
 │   ├── authMiddleware.ts              # Firebase ID token verification & role resolution
 │   ├── demoData.ts                    # 7 synthetic demo flood incidents
 │   ├── duplicateDetectionService.ts   # Haversine spatial + temporal + text duplicate detection
-│   ├── firebaseAdmin.ts               # Firebase Admin SDK (Firestore & Auth via ADC)
+│   ├── firebaseAdmin.ts               # Firebase Admin SDK (FIREBASE_SERVICE_ACCOUNT_JSON + ADC fallback)
 │   ├── geminiService.ts               # Server-side @google/genai analysis, pairwise & Copilot calls
 │   ├── imageValidation.ts             # Magic-byte MIME checks & Firestore size guards
 │   ├── incidentRepository.ts          # Firestore persistence & production fail-closed guard
 │   ├── rateLimiter.ts                 # In-memory rate limiter, proxy trust & input validators
 │   ├── securityHeaders.ts             # Baseline HTTP security headers & conditional HSTS
-│   └── *.test.ts                      # 82 automated backend unit & integration tests
+│   └── *.test.ts                      # Automated backend & Vercel compatibility tests
 ├── src/
 │   ├── main.tsx                       # Entry point (ErrorBoundary -> AuthProvider -> App)
 │   ├── App.tsx                        # Workspace state & page routing
@@ -138,6 +140,7 @@ FloodLens provides a unified, human-in-the-loop flood intelligence workspace wit
 │   ├── components/                    # Layout, AuthModal, CopilotDrawer, DuplicateAssessmentPanel, ErrorBoundary, etc.
 │   ├── pages/                         # Overview, LiveIncidents, IncidentQueue, SubmitReport, IncidentDetails, ReviewCenter, Analytics
 │   └── types/incident.ts              # Shared TypeScript interfaces
+├── vercel.json                        # Vercel static output, /api rewrite, SPA fallback & edge headers
 ├── .env.example                       # Placeholder environment variable template
 ├── package.json                       # Scripts & dependencies
 └── vite.config.ts                     # Vite 8 build config (copies static demo assets into dist/)
@@ -147,7 +150,7 @@ FloodLens provides a unified, human-in-the-loop flood intelligence workspace wit
 
 ## Firebase & Firestore Integration
 
-- **Server-Side Admin SDK (`server/firebaseAdmin.ts`):** Uses `firebase-admin/app`, `firebase-admin/firestore`, and `firebase-admin/auth` with Application Default Credentials (no service-account JSON key files committed or required). Defaults to project `floodlens-ea119` or `FIREBASE_PROJECT_ID`.
+- **Server-Side Admin SDK (`server/firebaseAdmin.ts`):** Uses `firebase-admin/app`, `firebase-admin/firestore`, and `firebase-admin/auth`, initialized once per process/serverless function instance and validated against `floodlens-ea119`. Supports `FIREBASE_SERVICE_ACCOUNT_JSON` (for Vercel) and preserves Application Default Credentials (ADC) for compatible local/Google Cloud environments. Fails closed on Vercel if `FIREBASE_SERVICE_ACCOUNT_JSON` is missing or malformed.
 - **Collection Schema (`incidents`):** Stores structured incident documents including location metadata, severity, review status, optional inline optimized JPEG/PNG/WebP evidence (`<= 450 KB` decoded image cap; `<= 920 KB` serialized document limit below Firestore's 1 MiB ceiling), AI analysis, duplicate assessments, and audit logs.
 - **Production vs. Development Persistence (`server/incidentRepository.ts`):**
   - **Production (`NODE_ENV=production`):** Cloud Firestore is strictly authoritative. Ephemeral `/tmp` fallback and automatic empty-collection seeding are disabled; Firestore outages return a sanitized HTTP `503` (`FIRESTORE_UNAVAILABLE`).
@@ -219,14 +222,15 @@ All variable names are documented in `.env.example`. Replace placeholders with y
 
 | Variable | Scope | Required | Description |
 | :--- | :--- | :--- | :--- |
-| `FIREBASE_PROJECT_ID` | Server | Yes (prod) | Target Firebase / GCP project ID (e.g. `floodlens-ea119`) |
 | `GEMINI_KEY_API` | Server secret | Yes | Primary server-side Google Gemini API key (`GEMINI_API_KEY` is also supported as fallback) |
+| `FIREBASE_PROJECT_ID` | Server | Yes (prod) | Target Firebase project ID (`floodlens-ea119`) |
+| `FIREBASE_SERVICE_ACCOUNT_JSON` | Server secret | Yes on Vercel | Single-line JSON string of the Firebase Admin service account for `floodlens-ea119` (ADC is preserved locally/on GCP when unset) |
 | `REVIEWER_ALLOWLIST_EMAILS` | Server | Optional | Comma-separated verified emails granted the `reviewer` role (alternative to Firebase custom claims) |
-| `VITE_FIREBASE_API_KEY` | Public build-time | Yes | Firebase Web App public API key (inlined by Vite at build time) |
+| `VITE_FIREBASE_API_KEY` | Public build-time | Yes | Firebase Web App public API key (inlined by Vite during `npm run build`) |
 | `VITE_FIREBASE_AUTH_DOMAIN` | Public build-time | Yes | Firebase Auth domain (e.g. `<project-id>.firebaseapp.com`) |
-| `VITE_FIREBASE_PROJECT_ID` | Public build-time | Yes | Firebase project ID matching `FIREBASE_PROJECT_ID` |
+| `VITE_FIREBASE_PROJECT_ID` | Public build-time | Yes | Firebase project ID matching `FIREBASE_PROJECT_ID` (`floodlens-ea119`) |
 | `VITE_FIREBASE_APP_ID` | Public build-time | Yes | Firebase Web App ID |
-| `PORT` | Server | Optional | Listening port (defaults to `3000`; set automatically by Cloud Run) |
+| `PORT` | Server | Optional | Listening port for local/Cloud Run server (defaults to `3000`) |
 
 > **Important:** Never put `GEMINI_KEY_API` in any `VITE_*` variable, and never commit `.env` files or service-account JSON keys.
 
@@ -256,16 +260,17 @@ GEMINI_API_KEY="" GEMINI_KEY_API="" npx tsx --test server/*.test.ts
 
 ---
 
-## Deployment Information (Google Cloud Run)
+## Deployment Information (Vercel — Single-Domain Full-Stack)
 
-FloodLens is configured for single-service deployment on **Google Cloud Run**:
-- **Build step:** `npm run build` compiles the React SPA into `dist/` and copies demo static image assets (`src/assets`) into `dist/src/assets`. All four `VITE_FIREBASE_*` variables must be available during this build step so Vite inlines them into the bundle.
-- **Start command:** `npm start` executes `node server.ts --production`, which sets `NODE_ENV=production`, binds `0.0.0.0` on `process.env.PORT || 3000`, serves `dist/` with SPA fallback, and enforces production Firestore and security guards.
-- **Runtime requirements:**
-  - **Node.js `22.18+`** (if deploying with an older Node 20 buildpack, run `npx tsx server.ts --production` instead).
-  - **IAM:** Deploy to the Firebase GCP project (`floodlens-ea119`) or ensure the Cloud Run service account has Firestore (`roles/datastore.user`) and Firebase Auth permissions via Application Default Credentials.
-  - **Secrets:** Inject `GEMINI_KEY_API` via Google Cloud Secret Manager or AI Studio Secrets.
-  - **Post-Deployment Step:** Add the resulting Cloud Run hostname (and any custom domain) to **Firebase Console → Authentication → Settings → Authorized domains** so Google sign-in popups succeed in production.
+FloodLens is configured via `vercel.json` and `api/index.ts` for single-domain deployment on **Vercel** (frontend + backend served from the same origin):
+- **Static Frontend (`dist/`):** Vercel runs `npm run build` (`vite build`) and serves `dist/` (including `dist/assets/*` and copied `dist/src/assets/images/*`) directly from Vercel's CDN without `express.static()`.
+- **Express API Serverless Function (`api/index.ts`):** All `/api/*` requests rewrite to `/api`, handled by the singleton Express app from `createApiApp()`. `vercel.json` configures `maxDuration: 60` (for Gemini calls) and bundles `src/assets/images/**` for demo photo analysis.
+- **SPA Routing & Edge Headers:** Non-API routes fall back to `/index.html` for clean page refreshes, and `vercel.json` applies baseline security headers (`X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Permissions-Policy`) to CDN-served responses.
+- **Environment Variables on Vercel:**
+  - Set `GEMINI_KEY_API`, `FIREBASE_PROJECT_ID=floodlens-ea119`, `FIREBASE_SERVICE_ACCOUNT_JSON` (service account for `floodlens-ea119`), `REVIEWER_ALLOWLIST_EMAILS`, and all four `VITE_FIREBASE_*` variables in **Vercel Project Settings → Environment Variables** (available to Production and Build environments so Vite inlines `VITE_FIREBASE_*` during `npm run build`).
+- **Post-Deployment Step:** Add your deployed Vercel domain (`<your-app>.vercel.app` and any custom domain) to **Firebase Console → Authentication → Settings → Authorized domains** so Google popup sign-in works in production.
+
+*(Local development via `npm run dev` and standalone Node.js production hosting via `npm start` remain fully preserved.)*
 
 ---
 

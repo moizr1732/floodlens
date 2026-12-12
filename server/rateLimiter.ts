@@ -213,8 +213,11 @@ export function resolveTrustProxySetting(
     return false;
   }
 
-  // On Cloud Run (K_SERVICE defined), trust exactly 1 proxy hop (Google Front End).
-  if (env.K_SERVICE && env.K_SERVICE.trim().length > 0) {
+  // On Cloud Run (K_SERVICE) or Vercel (VERCEL), trust exactly 1 reverse-proxy hop.
+  if (
+    (env.K_SERVICE && env.K_SERVICE.trim().length > 0) ||
+    (env.VERCEL && env.VERCEL.trim().length > 0)
+  ) {
     return 1;
   }
 

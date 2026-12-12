@@ -1,6 +1,10 @@
 import fs from 'fs';
 import { createDemoIncidents } from './demoData.ts';
-import { getFirebaseProjectId, getFirestoreDb } from './firebaseAdmin.ts';
+import {
+  FirebaseAdminConfigError,
+  getFirebaseProjectId,
+  getFirestoreDb,
+} from './firebaseAdmin.ts';
 import { MAX_FIRESTORE_SERIALIZED_BYTES } from './imageValidation.ts';
 import type { Incident } from '../src/types/incident.ts';
 
@@ -72,7 +76,7 @@ export class FirestoreUnavailableError extends Error {
 }
 
 function isProductionMode(): boolean {
-  return process.env.NODE_ENV === 'production';
+  return process.env.NODE_ENV === 'production' || process.env.VERCEL_ENV === 'production';
 }
 
 export function prepareFirestoreDoc(incident: Incident): Record<string, unknown> {
@@ -117,9 +121,9 @@ export async function listIncidents(): Promise<{
     return { incidents: sorted, source: 'firestore' };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    if (isProd) {
+    if (isProd || err instanceof FirebaseAdminConfigError) {
       console.error(
-        `[FloodLens] Production Firestore read failed (${getFirebaseProjectId()}):`,
+        `[FloodLens] Production Firestore read failed:`,
         message
       );
       throw new FirestoreUnavailableError();
@@ -150,7 +154,7 @@ export async function getIncidentById(id: string): Promise<Incident | null> {
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     console.error(`[FloodLens] Firestore getIncidentById failed for ${id}:`, message);
-    if (isProd) {
+    if (isProd || err instanceof FirebaseAdminConfigError) {
       throw new FirestoreUnavailableError();
     }
   }
@@ -180,7 +184,7 @@ export async function saveNewIncident(incident: Incident): Promise<{
     }
     const message = err instanceof Error ? err.message : String(err);
     console.error(`[FloodLens] Firestore saveNewIncident failed for ${incident.id}:`, message);
-    if (isProd) {
+    if (isProd || err instanceof FirebaseAdminConfigError) {
       throw new FirestoreUnavailableError();
     }
     return { incident, persistedTo: 'json_fallback' };
@@ -215,7 +219,7 @@ export async function updateIncidentRecord(incident: Incident): Promise<{
     }
     const message = err instanceof Error ? err.message : String(err);
     console.error(`[FloodLens] Firestore updateIncidentRecord failed for ${incident.id}:`, message);
-    if (isProd) {
+    if (isProd || err instanceof FirebaseAdminConfigError) {
       throw new FirestoreUnavailableError();
     }
     return { incident, persistedTo: 'json_fallback' };
@@ -248,7 +252,7 @@ export async function resetDemoIncidents(): Promise<{
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     console.error('[FloodLens] Firestore resetDemoIncidents failed:', message);
-    if (isProd) {
+    if (isProd || err instanceof FirebaseAdminConfigError) {
       throw new FirestoreUnavailableError();
     }
     return { incidents: seeded, persistedTo: 'json_fallback' };

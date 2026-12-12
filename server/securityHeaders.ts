@@ -38,7 +38,9 @@ export function isConfirmedHttpsRequest(req: express.Request): boolean {
 export function createSecurityHeadersMiddleware(
   options: SecurityHeadersOptions = {}
 ): express.RequestHandler {
-  const isProduction = options.isProduction ?? (() => process.env.NODE_ENV === 'production');
+  const isProduction =
+    options.isProduction ??
+    (() => process.env.NODE_ENV === 'production' || process.env.VERCEL_ENV === 'production');
 
   return (req, res, next) => {
     res.setHeader('X-Content-Type-Options', SECURITY_HEADER_VALUES.xContentTypeOptions);
