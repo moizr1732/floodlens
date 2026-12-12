@@ -51,6 +51,12 @@ export const DEFAULT_RATE_LIMIT_CONFIGS = {
     windowMs: 10 * 60 * 1000,
     message: 'Too many demo reset requests. Please wait before resetting again.',
   },
+  copilot: {
+    name: 'copilot-chat',
+    maxRequests: 15,
+    windowMs: 5 * 60 * 1000,
+    message: 'Too many Copilot requests. Please wait briefly before asking another question.',
+  },
 } as const satisfies Record<string, RateLimitBucketConfig>;
 
 interface RateLimitEntry {

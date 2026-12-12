@@ -14,9 +14,12 @@ import {
 import { testFirestoreReadConnection } from './server/firebaseAdmin.ts';
 import {
   analyzeIncidentWithGemini,
+  askCopilotWithGemini,
+  classifySafeGeminiError,
   GeminiServiceError,
   isGeminiConfigured,
   refineDuplicateAssessmentWithGemini,
+  sanitizeCopilotHistory,
 } from './server/geminiService.ts';
 import {
   ImageValidationError,
@@ -43,6 +46,8 @@ import {
   validateQueryParams,
 } from './server/rateLimiter.ts';
 import type {
+  CopilotChatRequest,
+  CopilotHistoryMessage,
   CreateIncidentPayload,
   DuplicateAssessment,
   DuplicateReviewPayload,
@@ -76,6 +81,7 @@ export interface ServerDependencies {
   updateIncidentRecord: typeof updateIncidentRecord;
   resetDemoIncidents: typeof resetDemoIncidents;
   analyzeIncidentWithGemini: typeof analyzeIncidentWithGemini;
+  askCopilotWithGemini: typeof askCopilotWithGemini;
   detectDeterministicDuplicates: typeof detectDeterministicDuplicates;
   refineDuplicateAssessmentWithGemini: typeof refineDuplicateAssessmentWithGemini;
   testFirestoreReadConnection: typeof testFirestoreReadConnection;
@@ -91,6 +97,7 @@ const DEFAULT_DEPS: ServerDependencies = {
   updateIncidentRecord,
   resetDemoIncidents,
   analyzeIncidentWithGemini,
+  askCopilotWithGemini,
   detectDeterministicDuplicates,
   refineDuplicateAssessmentWithGemini,
   testFirestoreReadConnection,
@@ -377,6 +384,39 @@ const validateDuplicateReviewInput: express.RequestHandler = (req, res, next) =>
   next();
 };
 
+const MAX_COPILOT_MESSAGE_LENGTH = 1000;
+
+const validateCopilotChatInput: express.RequestHandler = (req, res, next) => {
+  const body = req.body as Partial<CopilotChatRequest>;
+
+  if (typeof body.message !== 'string') {
+    res.status(400).json({ error: 'A non-empty question message is required.' });
+    return;
+  }
+
+  const message = body.message.trim();
+  if (message.length === 0) {
+    res.status(400).json({ error: 'Question message cannot be empty.' });
+    return;
+  }
+  if (message.length > MAX_COPILOT_MESSAGE_LENGTH) {
+    res.status(400).json({
+      error: `Question message must not exceed ${MAX_COPILOT_MESSAGE_LENGTH} characters.`,
+    });
+    return;
+  }
+
+  // Safely sanitize history: excludes empty/malformed entries, truncates oversized items to <= 2000 chars,
+  // and keeps recent turns so invalid or long prior history never blocks or crashes the latest user message.
+  const sanitizedHistory = sanitizeCopilotHistory(body.history);
+
+  res.locals.validatedCopilotChat = {
+    message,
+    history: sanitizedHistory,
+  };
+  next();
+};
+
 const guardResetDemoProduction: express.RequestHandler = (_req, res, next) => {
   if (process.env.NODE_ENV === 'production') {
     res.status(403).json({ error: 'Demo dataset reset is disabled in production mode.' });
@@ -423,6 +463,13 @@ export function createApiApp(customDeps: Partial<ServerDependencies> = {}): expr
       now: deps.rateLimitClock,
     }),
     DEFAULT_RATE_LIMIT_CONFIGS.resetDemo.message
+  );
+  const copilotRateLimit = createRateLimitMiddleware(
+    new InMemoryRateLimiter({
+      ...DEFAULT_RATE_LIMIT_CONFIGS.copilot,
+      now: deps.rateLimitClock,
+    }),
+    DEFAULT_RATE_LIMIT_CONFIGS.copilot.message
   );
 
   app.get(
@@ -577,8 +624,8 @@ export function createApiApp(customDeps: Partial<ServerDependencies> = {}): expr
           action: 'Completed multimodal evidence analysis',
         });
       } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Gemini analysis unavailable';
-        newIncident.analysisError = msg;
+        const safeErr = classifySafeGeminiError(err, 'analysis');
+        newIncident.analysisError = safeErr.message;
       }
     }
 
@@ -607,11 +654,11 @@ export function createApiApp(customDeps: Partial<ServerDependencies> = {}): expr
           );
           newIncident.duplicateAssessment = sanitizeAssessmentForSubmission(refined.assessment);
         } catch (err) {
-          const reason = err instanceof Error ? err.message : 'Gemini comparison unavailable';
+          const safeErr = classifySafeGeminiError(err, 'pairwise');
           newIncident.duplicateAssessment = sanitizeAssessmentForSubmission({
             ...deterministicAssessment,
             aiComparisonStatus: 'unavailable',
-            aiComparisonNote: `Gemini pairwise comparison unavailable (${reason}). Deterministic assessment preserved.`,
+            aiComparisonNote: `Gemini pairwise comparison unavailable (${safeErr.message}). Deterministic assessment preserved.`,
           });
         }
       } else {
@@ -875,6 +922,38 @@ export function createApiApp(customDeps: Partial<ServerDependencies> = {}): expr
           res.status(err.statusCode).json({ error: err.message, code: 'DOCUMENT_TOO_LARGE' });
           return;
         }
+        if (err instanceof GeminiServiceError) {
+          res.status(err.statusCode).json({ error: err.message, code: err.code });
+          return;
+        }
+        throw err;
+      }
+    })
+  );
+
+  app.post(
+    '/api/copilot/chat',
+    validateJsonObjectBody('Invalid Copilot chat payload.'),
+    validateCopilotChatInput,
+    copilotRateLimit,
+    asyncHandler(async (_req, res) => {
+      res.locals.errorCode = 'INTERNAL_ERROR';
+      const { message, history } = res.locals.validatedCopilotChat as {
+        message: string;
+        history: CopilotHistoryMessage[];
+      };
+
+      // Strictly read-only: retrieve current incident records via the existing repository
+      const { incidents } = await deps.listIncidents();
+
+      try {
+        const reply = await deps.askCopilotWithGemini({
+          message,
+          history,
+          incidents,
+        });
+        res.json(reply);
+      } catch (err) {
         if (err instanceof GeminiServiceError) {
           res.status(err.statusCode).json({ error: err.message, code: err.code });
           return;

@@ -7,6 +7,7 @@ import {
   GitCompareArrows,
   Info,
   MinusCircle,
+  Radio,
   SearchCheck,
   ShieldCheck,
 } from 'lucide-react';
@@ -14,82 +15,96 @@ import type { DuplicateStatus, ReviewStatus, SeverityLevel } from '../types/inci
 
 const SEVERITY_META: Record<
   SeverityLevel,
-  { label: string; classes: string; dotColor: string; Icon: typeof AlertOctagon }
+  {
+    label: string;
+    textClass: string;
+    markerColor: string;
+    barColor: string;
+    Icon: typeof AlertOctagon;
+  }
 > = {
   critical: {
     label: 'Critical',
-    classes: 'text-red-700 bg-red-50 border border-red-200',
-    dotColor: '#DC2626',
+    textClass: 'text-[#B91C1C]',
+    markerColor: '#DC2626',
+    barColor: '#DC2626',
     Icon: AlertOctagon,
   },
   high: {
     label: 'High',
-    classes: 'text-orange-700 bg-orange-50 border border-orange-200',
-    dotColor: '#EA580C',
+    textClass: 'text-[#C2410C]',
+    markerColor: '#EA580C',
+    barColor: '#EA580C',
     Icon: AlertTriangle,
   },
   medium: {
     label: 'Medium',
-    classes: 'text-amber-700 bg-amber-50 border border-amber-200',
-    dotColor: '#D97706',
+    textClass: 'text-[#B45309]',
+    markerColor: '#D97706',
+    barColor: '#D97706',
     Icon: Info,
   },
   low: {
     label: 'Low',
-    classes: 'text-slate-700 bg-slate-100 border border-slate-200',
-    dotColor: '#475569',
+    textClass: 'text-[#475569]',
+    markerColor: '#64748B',
+    barColor: '#64748B',
     Icon: Info,
   },
 };
 
 const REVIEW_META: Record<
   ReviewStatus,
-  { label: string; classes: string; Icon: typeof Clock }
+  { label: string; textClass: string; barColor: string; Icon: typeof Clock }
 > = {
   unverified: {
     label: 'Unverified',
-    classes: 'text-slate-700 bg-slate-100 border border-slate-200',
+    textClass: 'text-[#475569]',
+    barColor: '#64748B',
     Icon: Clock,
   },
   in_review: {
     label: 'In Review',
-    classes: 'text-teal-800 bg-teal-50 border border-teal-200',
+    textClass: 'text-[#0F766E]',
+    barColor: '#0F9488',
     Icon: SearchCheck,
   },
   verified: {
     label: 'Verified',
-    classes: 'text-emerald-800 bg-emerald-50 border border-emerald-200',
+    textClass: 'text-[#15803D]',
+    barColor: '#16A34A',
     Icon: CheckCircle2,
   },
   dismissed: {
     label: 'Dismissed',
-    classes: 'text-slate-500 bg-slate-50 border border-slate-200',
+    textClass: 'text-[#64748B]',
+    barColor: '#94A3B8',
     Icon: MinusCircle,
   },
 };
 
 const DUPLICATE_META: Record<
   DuplicateStatus,
-  { label: string; classes: string; Icon: typeof GitCompareArrows }
+  { label: string; textClass: string; Icon: typeof GitCompareArrows }
 > = {
   none: {
     label: 'No Duplicate Flag',
-    classes: 'text-slate-600 bg-slate-50 border border-slate-200',
+    textClass: 'text-[#64748B]',
     Icon: ShieldCheck,
   },
   possible_duplicate: {
     label: 'Possible Duplicate',
-    classes: 'text-amber-800 bg-amber-50 border border-amber-200',
+    textClass: 'text-[#B45309]',
     Icon: GitCompareArrows,
   },
   confirmed_duplicate: {
     label: 'Confirmed Duplicate',
-    classes: 'text-indigo-800 bg-indigo-50 border border-indigo-200',
+    textClass: 'text-[#4338CA]',
     Icon: CopyCheck,
   },
   not_duplicate: {
     label: 'Not Duplicate',
-    classes: 'text-emerald-800 bg-emerald-50 border border-emerald-200',
+    textClass: 'text-[#15803D]',
     Icon: ShieldCheck,
   },
 };
@@ -99,7 +114,7 @@ export function SeverityIndicator({ severity }: { severity: SeverityLevel }) {
   const Icon = meta.Icon;
   return (
     <span
-      className={`inline-flex items-center gap-1.5 px-2 py-0.5 text-xs font-medium rounded whitespace-nowrap shrink-0 ${meta.classes}`}
+      className={`inline-flex items-center gap-1.5 text-xs font-semibold whitespace-nowrap shrink-0 ${meta.textClass}`}
     >
       <Icon className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
       <span>{meta.label}</span>
@@ -112,7 +127,7 @@ export function ReviewStatusIndicator({ status }: { status: ReviewStatus }) {
   const Icon = meta.Icon;
   return (
     <span
-      className={`inline-flex items-center gap-1.5 px-2 py-0.5 text-xs font-medium rounded whitespace-nowrap shrink-0 ${meta.classes}`}
+      className={`inline-flex items-center gap-1.5 text-xs font-medium whitespace-nowrap shrink-0 ${meta.textClass}`}
     >
       <Icon className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
       <span>{meta.label}</span>
@@ -125,7 +140,7 @@ export function DuplicateStatusIndicator({ status }: { status: DuplicateStatus }
   const Icon = meta.Icon;
   return (
     <span
-      className={`inline-flex items-center gap-1.5 px-2 py-0.5 text-xs font-medium rounded whitespace-nowrap shrink-0 ${meta.classes}`}
+      className={`inline-flex items-center gap-1.5 text-xs font-medium whitespace-nowrap shrink-0 ${meta.textClass}`}
     >
       <Icon className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
       <span>{meta.label}</span>
@@ -133,8 +148,45 @@ export function DuplicateStatusIndicator({ status }: { status: DuplicateStatus }
   );
 }
 
+export function RecordOriginIndicator({
+  isDemo,
+  onDark = false,
+}: {
+  isDemo: boolean;
+  onDark?: boolean;
+}) {
+  if (isDemo) {
+    return (
+      <span
+        className={`inline-flex items-center text-[11px] font-mono font-semibold tracking-tight whitespace-nowrap shrink-0 ${
+          onDark ? 'text-slate-300' : 'text-[#475569]'
+        }`}
+        title="Synthetic demonstration dataset record"
+      >
+        DEMO
+      </span>
+    );
+  }
+
+  return (
+    <span
+      className={`inline-flex items-center gap-1 text-[11px] font-semibold whitespace-nowrap shrink-0 ${
+        onDark ? 'text-[#5EEAD4]' : 'text-[#0F766E]'
+      }`}
+      title="User-submitted field incident report"
+    >
+      <Radio className="w-3 h-3 shrink-0" aria-hidden="true" />
+      <span>Field Report</span>
+    </span>
+  );
+}
+
 export function getSeverityColor(severity: SeverityLevel): string {
-  return SEVERITY_META[severity].dotColor;
+  return SEVERITY_META[severity].markerColor;
+}
+
+export function getReviewStatusColor(status: ReviewStatus): string {
+  return REVIEW_META[status].barColor;
 }
 
 export function formatRelativeTime(iso: string): string {

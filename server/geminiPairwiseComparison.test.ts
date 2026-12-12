@@ -2,9 +2,13 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { detectDeterministicDuplicates } from './duplicateDetectionService.ts';
 import {
+  analyzeIncidentWithGemini,
   compareIncidentPairWithGemini,
+  GeminiServiceError,
+  isGeminiConfigured,
   parseAndValidatePairwiseResponse,
   refineDuplicateAssessmentWithGemini,
+  resolveGeminiApiKey,
   type PairwiseGenerateContentFn,
 } from './geminiService.ts';
 import type { Incident } from '../src/types/incident.ts';
@@ -205,7 +209,7 @@ test('malformed or corrupted image data URL safely falls back to text-only compa
   }
 });
 
-test('oversized uploaded (>450 KB decoded) and oversized local demo images are not attached to Gemini', async () => {
+test('oversized uploaded (>450 KB decoded) images are excluded while optimized local demo images (<=450 KB) are attached to Gemini', async () => {
   const oversizedUploaded = makeFakeJpegDataUrl(451 * 1024);
   const validSmall = makeFakeJpegDataUrl(2048);
 
@@ -232,9 +236,9 @@ test('oversized uploaded (>450 KB decoded) and oversized local demo images are n
   );
   assert.equal(uploadedInlineCount, 0);
 
-  // Case 2: Oversized local demo assets (>900 KB on disk) -> text-only
+  // Case 2: Optimized local demo assets (<=380 KB on disk after Milestone 7.1) -> both attached
   let demoInlineCount = -1;
-  await compareIncidentPairWithGemini(
+  const demoResult = await compareIncidentPairWithGemini(
     makeIncident({
       id: 'FL-DEMO-A',
       evidenceImageUrl: '/src/assets/images/demo_flood_underpass_1797013749844.jpg',
@@ -250,16 +254,17 @@ test('oversized uploaded (>450 KB decoded) and oversized local demo images are n
           text: JSON.stringify({
             relationship: 'related_nearby_event',
             confidence: 'moderate',
-            explanation: 'Compared via text only; oversized demo assets excluded.',
+            explanation: 'Compared both optimized demo evidence photographs.',
             matchingCues: ['Same corridor'],
-            differingCues: ['Image comparison unavailable'],
-            evidenceCompared: false,
+            differingCues: ['Different structures visible in photos'],
+            evidenceCompared: true,
           }),
         };
       },
     }
   );
-  assert.equal(demoInlineCount, 0);
+  assert.equal(demoInlineCount, 2);
+  assert.equal(demoResult.evidenceCompared, true);
 });
 
 test('parseAndValidatePairwiseResponse rejects empty response, invalid JSON, bad enums, bad arrays, and hallucinated evidenceCompared', () => {
@@ -523,7 +528,9 @@ test('refineDuplicateAssessmentWithGemini preserves deterministic assessment whe
   const existing = [makeIncident({ id: 'FL-CAND-NOKEY', reportedAt: minsBefore(20) })];
   const deterministic = detectDeterministicDuplicates(target, existing);
 
-  const prevKey = process.env.GEMINI_API_KEY;
+  const prevPrimary = process.env.GEMINI_KEY_API;
+  const prevFallback = process.env.GEMINI_API_KEY;
+  delete process.env.GEMINI_KEY_API;
   delete process.env.GEMINI_API_KEY;
   try {
     const result = await refineDuplicateAssessmentWithGemini(target, existing, deterministic);
@@ -532,8 +539,94 @@ test('refineDuplicateAssessmentWithGemini preserves deterministic assessment whe
     assert.equal(result.assessment.aiComparisonStatus, 'unavailable');
     assert.deepEqual(result.assessment.candidates, deterministic.candidates);
   } finally {
-    if (prevKey !== undefined) {
-      process.env.GEMINI_API_KEY = prevKey;
+    if (prevPrimary !== undefined) {
+      process.env.GEMINI_KEY_API = prevPrimary;
+    } else {
+      delete process.env.GEMINI_KEY_API;
+    }
+    if (prevFallback !== undefined) {
+      process.env.GEMINI_API_KEY = prevFallback;
+    } else {
+      delete process.env.GEMINI_API_KEY;
+    }
+  }
+});
+
+test('Gemini API key resolution prioritizes GEMINI_KEY_API, falls back to GEMINI_API_KEY, and fails safely with GEMINI_NOT_CONFIGURED when both are missing', async () => {
+  // 1. New variable GEMINI_KEY_API takes priority when both are set
+  assert.equal(
+    resolveGeminiApiKey({
+      GEMINI_KEY_API: 'new-test-key',
+      GEMINI_API_KEY: 'legacy-test-key',
+    }),
+    'new-test-key'
+  );
+
+  // 2. Falls back to GEMINI_API_KEY when GEMINI_KEY_API is missing, empty, or placeholder
+  assert.equal(
+    resolveGeminiApiKey({
+      GEMINI_API_KEY: 'legacy-test-key',
+    }),
+    'legacy-test-key'
+  );
+  assert.equal(
+    resolveGeminiApiKey({
+      GEMINI_KEY_API: '   ',
+      GEMINI_API_KEY: 'legacy-test-key',
+    }),
+    'legacy-test-key'
+  );
+  assert.equal(
+    resolveGeminiApiKey({
+      GEMINI_KEY_API: 'MY_GEMINI_API_KEY',
+      GEMINI_API_KEY: 'legacy-test-key',
+    }),
+    'legacy-test-key'
+  );
+
+  // 3. Both missing or placeholders -> null + GEMINI_NOT_CONFIGURED (503)
+  assert.equal(resolveGeminiApiKey({}), null);
+  assert.equal(
+    resolveGeminiApiKey({
+      GEMINI_KEY_API: 'MY_GEMINI_API_KEY',
+      GEMINI_API_KEY: 'MY_GEMINI_API_KEY',
+    }),
+    null
+  );
+
+  const prevPrimary = process.env.GEMINI_KEY_API;
+  const prevFallback = process.env.GEMINI_API_KEY;
+  try {
+    process.env.GEMINI_KEY_API = 'primary-env-key';
+    process.env.GEMINI_API_KEY = 'legacy-env-key';
+    assert.equal(isGeminiConfigured(), true);
+    assert.equal(resolveGeminiApiKey(), 'primary-env-key');
+
+    delete process.env.GEMINI_KEY_API;
+    assert.equal(isGeminiConfigured(), true);
+    assert.equal(resolveGeminiApiKey(), 'legacy-env-key');
+
+    delete process.env.GEMINI_API_KEY;
+    assert.equal(isGeminiConfigured(), false);
+    assert.equal(resolveGeminiApiKey(), null);
+
+    await assert.rejects(
+      () => analyzeIncidentWithGemini(makeIncident({ id: 'FL-NOKEY-TEST' })),
+      (err) =>
+        err instanceof GeminiServiceError &&
+        err.statusCode === 503 &&
+        err.code === 'GEMINI_NOT_CONFIGURED'
+    );
+  } finally {
+    if (prevPrimary !== undefined) {
+      process.env.GEMINI_KEY_API = prevPrimary;
+    } else {
+      delete process.env.GEMINI_KEY_API;
+    }
+    if (prevFallback !== undefined) {
+      process.env.GEMINI_API_KEY = prevFallback;
+    } else {
+      delete process.env.GEMINI_API_KEY;
     }
   }
 });

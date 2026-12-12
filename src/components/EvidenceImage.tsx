@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { CameraOff } from 'lucide-react';
 
 interface EvidenceImageProps {
@@ -16,15 +16,26 @@ export function EvidenceImage({
 }: EvidenceImageProps) {
   const [hasError, setHasError] = useState(false);
 
+  // Reset image load error state whenever the target evidence source changes
+  useEffect(() => {
+    setHasError(false);
+  }, [src]);
+
   if (!src || hasError) {
     return (
       <div
-        className={`flex flex-col items-center justify-center bg-slate-100 border border-slate-200 rounded-md text-slate-500 p-6 text-center ${className}`}
+        role="img"
+        aria-label={emptyLabel}
+        className={`flex flex-col items-center justify-center bg-[#F1F5F9] border border-slate-200/90 rounded-lg text-slate-600 p-6 text-center ${className}`}
       >
-        <CameraOff className="w-7 h-7 text-slate-400 mb-2" aria-hidden="true" />
-        <p className="text-xs font-medium text-slate-600">{emptyLabel}</p>
-        <p className="text-xs text-slate-400 mt-0.5">
-          Text observation and coordinate metadata remain available for review
+        <div className="w-10 h-10 rounded-lg bg-white border border-slate-200/80 flex items-center justify-center mb-2.5">
+          <CameraOff className="w-5 h-5 text-slate-400" aria-hidden="true" />
+        </div>
+        <p className="text-xs font-semibold text-[#0F2740]">
+          {hasError && src ? 'Field photograph unavailable' : emptyLabel}
+        </p>
+        <p className="text-xs text-slate-500 mt-1 max-w-[260px] leading-relaxed">
+          Text observation, coordinates, and verification metadata remain intact for review.
         </p>
       </div>
     );
@@ -36,7 +47,7 @@ export function EvidenceImage({
       alt={alt}
       referrerPolicy="no-referrer"
       onError={() => setHasError(true)}
-      className={`rounded-md border border-slate-200 bg-slate-100 ${className}`}
+      className={`rounded-lg border border-slate-200/90 bg-slate-100 ${className}`}
     />
   );
 }

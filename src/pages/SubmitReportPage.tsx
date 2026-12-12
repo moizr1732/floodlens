@@ -1,5 +1,17 @@
 import { useRef, useState, type ChangeEvent, type FormEvent } from 'react';
-import { ImagePlus, Loader2, MapPin, Trash2 } from 'lucide-react';
+import {
+  AlertCircle,
+  Camera,
+  CheckCircle2,
+  Cpu,
+  ImagePlus,
+  Info,
+  Loader2,
+  MapPin,
+  RefreshCw,
+  ShieldAlert,
+  Trash2,
+} from 'lucide-react';
 import { optimizeEvidenceImage } from '../utils/imageOptimizer.ts';
 import type {
   CreateIncidentPayload,
@@ -14,12 +26,30 @@ interface SubmitReportPageProps {
 }
 
 const SECTOR_PRESETS: Array<{ label: string; sector: string; lat: number; lon: number }> = [
-  { label: 'North Basin (DEMO Grid)', sector: 'North Basin', lat: 45.526, lon: -122.675 },
-  { label: 'Central Channel (DEMO Grid)', sector: 'Central Channel', lat: 45.518, lon: -122.669 },
-  { label: 'Harborfront (DEMO Grid)', sector: 'Harborfront', lat: 45.509, lon: -122.658 },
-  { label: 'East Residential (DEMO Grid)', sector: 'East Residential', lat: 45.529, lon: -122.651 },
-  { label: 'South Greenway (DEMO Grid)', sector: 'South Greenway', lat: 45.505, lon: -122.672 },
+  { label: 'North Basin', sector: 'North Basin', lat: 45.526, lon: -122.675 },
+  { label: 'Central Channel', sector: 'Central Channel', lat: 45.518, lon: -122.669 },
+  { label: 'Harborfront', sector: 'Harborfront', lat: 45.509, lon: -122.658 },
+  { label: 'East Residential', sector: 'East Residential', lat: 45.529, lon: -122.651 },
+  { label: 'South Greenway', sector: 'South Greenway', lat: 45.505, lon: -122.672 },
 ];
+
+const DEMO_BASIN_BOUNDS = {
+  minLat: 45.498,
+  maxLat: 45.54,
+  minLon: -122.692,
+  maxLon: -122.642,
+};
+
+function isValidCoordinateBounds(lat: number, lon: number): boolean {
+  return (
+    Number.isFinite(lat) &&
+    Number.isFinite(lon) &&
+    lat >= -90 &&
+    lat <= 90 &&
+    lon >= -180 &&
+    lon <= 180
+  );
+}
 
 export function SubmitReportPage({
   geminiConfigured,
@@ -27,6 +57,7 @@ export function SubmitReportPage({
   onCancel,
 }: SubmitReportPageProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const submitLockRef = useRef(false);
 
   const [title, setTitle] = useState('');
   const [category, setCategory] = useState<HazardCategory>('Road Flooding');
@@ -42,38 +73,78 @@ export function SubmitReportPage({
   const [evidenceMetaText, setEvidenceMetaText] = useState<string>('');
   const [evidenceCaption, setEvidenceCaption] = useState('');
   const [optimizingImage, setOptimizingImage] = useState(false);
+  const [optimizingFileName, setOptimizingFileName] = useState('');
+  const [imageError, setImageError] = useState<string | null>(null);
   const [runAiAnalysis, setRunAiAnalysis] = useState(geminiConfigured);
   const [submitting, setSubmitting] = useState(false);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+  const [submitSuccess, setSubmitSuccess] = useState<string | null>(null);
+
+  const parsedLat = Number(latitude);
+  const parsedLon = Number(longitude);
+  const coordsValid =
+    latitude.trim() !== '' &&
+    longitude.trim() !== '' &&
+    isValidCoordinateBounds(parsedLat, parsedLon);
+  const coordsInDemoBasin =
+    coordsValid &&
+    parsedLat >= DEMO_BASIN_BOUNDS.minLat &&
+    parsedLat <= DEMO_BASIN_BOUNDS.maxLat &&
+    parsedLon >= DEMO_BASIN_BOUNDS.minLon &&
+    parsedLon <= DEMO_BASIN_BOUNDS.maxLon;
+
+  const section1Ready = title.trim().length > 0 && description.trim().length > 0;
+  const section2Ready = locationName.trim().length > 0 && coordsValid;
 
   const handleImageChange = async (e: ChangeEvent<HTMLInputElement>) => {
-    setErrorMessage(null);
+    setImageError(null);
+    setSubmitError(null);
     const file = e.target.files?.[0];
     if (!file) return;
 
     setOptimizingImage(true);
+    setOptimizingFileName(file.name);
     try {
       const optimized = await optimizeEvidenceImage(file);
+      const savedPct =
+        optimized.originalByteSize > 0
+          ? Math.max(
+              0,
+              Math.round((1 - optimized.byteSize / optimized.originalByteSize) * 100)
+            )
+          : 0;
       setEvidenceImageDataUrl(optimized.dataUrl);
       setEvidenceFileName(file.name);
       setEvidenceMetaText(
         `Optimized JPEG · ${optimized.width}×${optimized.height}px · ${Math.round(
           optimized.byteSize / 1024
-        )} KB (from ${Math.round(optimized.originalByteSize / 1024)} KB)`
+        )} KB (from ${Math.round(optimized.originalByteSize / 1024)} KB${
+          savedPct > 0 ? `, -${savedPct}%` : ''
+        })`
       );
     } catch (err) {
       setEvidenceImageDataUrl(undefined);
       setEvidenceFileName('');
       setEvidenceMetaText('');
       if (fileInputRef.current) fileInputRef.current.value = '';
-      setErrorMessage(
+      setImageError(
         err instanceof Error
           ? err.message
-          : 'Image optimization failed. Please retry with another photo.'
+          : 'Image optimization failed. Try another JPEG, PNG, or WebP photograph.'
       );
     } finally {
       setOptimizingImage(false);
+      setOptimizingFileName('');
     }
+  };
+
+  const clearEvidenceImage = () => {
+    setEvidenceImageDataUrl(undefined);
+    setEvidenceFileName('');
+    setEvidenceMetaText('');
+    setEvidenceCaption('');
+    setImageError(null);
+    if (fileInputRef.current) fileInputRef.current.value = '';
   };
 
   const applyPreset = (preset: (typeof SECTOR_PRESETS)[number]) => {
@@ -84,57 +155,149 @@ export function SubmitReportPage({
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    setErrorMessage(null);
+    if (submitLockRef.current || submitting || optimizingImage) return;
 
-    const latNum = Number(latitude);
-    const lonNum = Number(longitude);
-    if (!Number.isFinite(latNum) || !Number.isFinite(lonNum)) {
-      setErrorMessage('Latitude and longitude must be valid decimal numbers.');
+    setSubmitError(null);
+    setSubmitSuccess(null);
+
+    const trimmedTitle = title.trim();
+    const trimmedDesc = description.trim();
+    const trimmedLocation = locationName.trim();
+
+    if (!trimmedTitle || !trimmedDesc || !trimmedLocation) {
+      setSubmitError(
+        'Incident summary title, observed conditions description, and location name are required.'
+      );
       return;
     }
 
+    if (!coordsValid) {
+      setSubmitError(
+        'Coordinates must be valid decimal numbers: latitude between -90 and 90, longitude between -180 and 180.'
+      );
+      return;
+    }
+
+    submitLockRef.current = true;
     setSubmitting(true);
     try {
       await onSubmitReport({
-        title: title.trim(),
-        description: description.trim(),
+        title: trimmedTitle,
+        description: trimmedDesc,
         category,
         severity,
-        locationName: locationName.trim(),
+        locationName: trimmedLocation,
         sector: sector.trim() || 'Field Submission',
-        latitude: latNum,
-        longitude: lonNum,
+        latitude: parsedLat,
+        longitude: parsedLon,
         reportedBy: reportedBy.trim() || 'Field Reporter',
         evidenceImageDataUrl,
         evidenceCaption: evidenceCaption.trim() || undefined,
         runAiAnalysis,
       });
+      setSubmitSuccess(
+        'Report submitted as Unverified and queued for human review. Opening incident details...'
+      );
     } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : 'Unable to submit incident report.');
+      const message =
+        err instanceof Error ? err.message : 'Unable to submit incident report. Please retry.';
+      setSubmitError(message);
+    } finally {
+      submitLockRef.current = false;
       setSubmitting(false);
     }
   };
 
   return (
-    <div className="max-w-4xl mx-auto">
-      <form
-        onSubmit={handleSubmit}
-        className="bg-white border border-slate-200 rounded-lg divide-y divide-slate-200"
-      >
-        <div className="p-6">
-          <h2 className="text-lg font-bold text-[#0F2740]">Submit Flood Incident Report</h2>
-          <p className="text-sm text-slate-500 mt-1">
-            Submitted reports enter the queue as <span className="font-medium text-slate-700">Unverified</span> for human review. Do not submit real-world life-safety emergencies here.
+    <div className="max-w-4xl mx-auto space-y-5 min-w-0">
+      {/* Intake Transparency & Non-Dispatch Banner */}
+      <div className="bg-[#0F2740] text-slate-100 border border-[#173A59] rounded-xl p-5 flex flex-col sm:flex-row sm:items-start justify-between gap-4">
+        <div className="space-y-1.5 min-w-0">
+          <div className="flex items-center gap-2">
+            <ShieldAlert className="w-4 h-4 text-[#5EEAD4] shrink-0" aria-hidden="true" />
+            <h2 className="text-base sm:text-lg font-bold text-white">
+              Submit Field Flood Incident Report
+            </h2>
+          </div>
+          <p className="text-xs sm:text-sm text-slate-200 leading-relaxed">
+            New submissions enter the triage queue as{' '}
+            <strong className="font-semibold text-white">Unverified</strong> and require human
+            corroboration. Submitting a report does not automatically verify an emergency or
+            dispatch life-safety responders.
           </p>
         </div>
 
-        {/* Core Incident Details */}
-        <div className="p-6 space-y-5">
+        {/* Guided Section Readiness Indicator */}
+        <ol
+          aria-label="Submission section readiness"
+          className="flex sm:flex-col gap-2 text-[11px] font-medium text-slate-300 shrink-0"
+        >
+          <li className="flex items-center gap-1.5 whitespace-nowrap">
+            <CheckCircle2
+              className={`w-3.5 h-3.5 shrink-0 ${
+                section1Ready ? 'text-[#5EEAD4]' : 'text-slate-500'
+              }`}
+              aria-hidden="true"
+            />
+            <span className={section1Ready ? 'text-white' : ''}>01. Hazard</span>
+          </li>
+          <li className="flex items-center gap-1.5 whitespace-nowrap">
+            <CheckCircle2
+              className={`w-3.5 h-3.5 shrink-0 ${
+                section2Ready ? 'text-[#5EEAD4]' : 'text-slate-500'
+              }`}
+              aria-hidden="true"
+            />
+            <span className={section2Ready ? 'text-white' : ''}>02. Location</span>
+          </li>
+          <li className="flex items-center gap-1.5 whitespace-nowrap">
+            <Camera
+              className={`w-3.5 h-3.5 shrink-0 ${
+                evidenceImageDataUrl ? 'text-[#5EEAD4]' : 'text-slate-400'
+              }`}
+              aria-hidden="true"
+            />
+            <span className={evidenceImageDataUrl ? 'text-white' : ''}>03. Evidence (opt)</span>
+          </li>
+        </ol>
+      </div>
+
+      {/* Main Structured Intake Form */}
+      <form
+        onSubmit={handleSubmit}
+        noValidate
+        className="bg-white border border-slate-200/90 rounded-xl divide-y divide-slate-200/80 overflow-hidden"
+      >
+        {/* SECTION 01: Core Incident Details */}
+        <section aria-labelledby="intake-step-1" className="p-5 sm:p-6 space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 id="intake-step-1" className="text-sm sm:text-base font-bold text-[#0F2740]">
+                01. Hazard Classification &amp; Observed Conditions
+              </h3>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Title and observed conditions are required; original wording is preserved verbatim
+                for human reviewers.
+              </p>
+            </div>
+            <span className="text-xs text-slate-500">
+              <span className="text-red-600 font-semibold">*</span> Required
+            </span>
+          </div>
+
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div className="md:col-span-2">
-              <label htmlFor="report-title" className="block text-xs font-semibold text-slate-700 mb-1.5">
-                Incident Summary Title <span className="text-red-600">*</span>
-              </label>
+              <div className="flex items-center justify-between mb-1.5">
+                <label
+                  htmlFor="report-title"
+                  className="text-xs font-semibold text-slate-700"
+                >
+                  Incident Summary Title <span className="text-red-600">*</span>
+                </label>
+                <span className="text-[11px] font-mono text-slate-400 tabular-nums">
+                  {title.length}/140
+                </span>
+              </div>
               <input
                 id="report-title"
                 type="text"
@@ -142,20 +305,25 @@ export function SubmitReportPage({
                 maxLength={140}
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
+                disabled={submitting}
                 placeholder="e.g., Standing water across eastbound lanes near Cedar Bridge"
-                className="w-full px-3.5 py-2 text-sm bg-white border border-slate-200 rounded-md focus:outline-none focus:border-[#0F9488]"
+                className="w-full px-3.5 py-2.5 text-sm bg-white border border-slate-200 rounded-lg text-[#0F2740] placeholder:text-slate-400 focus:outline-none focus:border-[#0F9488] disabled:bg-slate-50"
               />
             </div>
 
             <div>
-              <label htmlFor="report-category" className="block text-xs font-semibold text-slate-700 mb-1.5">
-                Hazard Category
+              <label
+                htmlFor="report-category"
+                className="block text-xs font-semibold text-slate-700 mb-1.5"
+              >
+                Hazard Category <span className="font-normal text-slate-400">(Optional)</span>
               </label>
               <select
                 id="report-category"
                 value={category}
                 onChange={(e) => setCategory(e.target.value as HazardCategory)}
-                className="w-full px-3.5 py-2 text-sm bg-white border border-slate-200 rounded-md focus:outline-none focus:border-[#0F9488]"
+                disabled={submitting}
+                className="w-full px-3.5 py-2.5 text-sm bg-white border border-slate-200 rounded-lg text-[#0F2740] focus:outline-none focus:border-[#0F9488] disabled:bg-slate-50"
               >
                 <option value="Road Flooding">Road Flooding</option>
                 <option value="River Overflow">River Overflow</option>
@@ -166,14 +334,19 @@ export function SubmitReportPage({
             </div>
 
             <div>
-              <label htmlFor="report-severity" className="block text-xs font-semibold text-slate-700 mb-1.5">
-                Initial Severity Estimate
+              <label
+                htmlFor="report-severity"
+                className="block text-xs font-semibold text-slate-700 mb-1.5"
+              >
+                Initial Severity Estimate{' '}
+                <span className="font-normal text-slate-400">(Unverified)</span>
               </label>
               <select
                 id="report-severity"
                 value={severity}
                 onChange={(e) => setSeverity(e.target.value as SeverityLevel)}
-                className="w-full px-3.5 py-2 text-sm bg-white border border-slate-200 rounded-md focus:outline-none focus:border-[#0F9488]"
+                disabled={submitting}
+                className="w-full px-3.5 py-2.5 text-sm bg-white border border-slate-200 rounded-lg text-[#0F2740] focus:outline-none focus:border-[#0F9488] disabled:bg-slate-50"
               >
                 <option value="critical">Critical — Impassable / Immediate structural risk</option>
                 <option value="high">High — Significant flooding or rapid rise</option>
@@ -183,9 +356,17 @@ export function SubmitReportPage({
             </div>
 
             <div className="md:col-span-2">
-              <label htmlFor="report-description" className="block text-xs font-semibold text-slate-700 mb-1.5">
-                Observed Conditions &amp; Description <span className="text-red-600">*</span>
-              </label>
+              <div className="flex items-center justify-between mb-1.5">
+                <label
+                  htmlFor="report-description"
+                  className="text-xs font-semibold text-slate-700"
+                >
+                  Observed Conditions &amp; Description <span className="text-red-600">*</span>
+                </label>
+                <span className="text-[11px] font-mono text-slate-400 tabular-nums">
+                  {description.length}/2000
+                </span>
+              </div>
               <textarea
                 id="report-description"
                 required
@@ -193,29 +374,47 @@ export function SubmitReportPage({
                 maxLength={2000}
                 value={description}
                 onChange={(e) => setDescription(e.target.value)}
-                placeholder="Describe water depth reference points, flow direction, blocked access, or nearby infrastructure..."
-                className="w-full px-3.5 py-2 text-sm bg-white border border-slate-200 rounded-md focus:outline-none focus:border-[#0F9488]"
+                disabled={submitting}
+                placeholder="Describe water depth relative to curbs or tires, flow speed, blocked lanes, or nearby infrastructure..."
+                className="w-full px-3.5 py-2.5 text-sm bg-white border border-slate-200 rounded-lg text-[#0F2740] placeholder:text-slate-400 focus:outline-none focus:border-[#0F9488] disabled:bg-slate-50"
               />
             </div>
           </div>
-        </div>
+        </section>
 
-        {/* Location & Reporter */}
-        <div className="p-6 space-y-4">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-            <div className="flex items-center gap-2 text-sm font-semibold text-[#0F2740]">
-              <MapPin className="w-4 h-4 text-[#0F9488]" aria-hidden="true" />
-              <span>Location &amp; Coordinates</span>
+        {/* SECTION 02: Location, Coordinates & Reporter */}
+        <section aria-labelledby="intake-step-2" className="p-5 sm:p-6 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+            <div>
+              <h3
+                id="intake-step-2"
+                className="text-sm sm:text-base font-bold text-[#0F2740] flex items-center gap-2"
+              >
+                <MapPin className="w-4 h-4 text-[#0F9488] shrink-0" aria-hidden="true" />
+                <span>02. Location, Coordinates &amp; Source</span>
+              </h3>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Location name is required; decimal coordinates accept any valid latitude (-90 to 90)
+                and longitude (-180 to 180).
+              </p>
             </div>
+          </div>
+
+          {/* Optional DEMO Basin Coordinate Presets */}
+          <div className="rounded-lg bg-[#F8FAFC] border border-slate-200/80 p-3 space-y-2">
+            <span className="block text-[11px] font-semibold text-slate-600">
+              Optional DEMO Basin Coordinate Presets (for quick map plotting):
+            </span>
             <div className="flex flex-wrap gap-1.5">
               {SECTOR_PRESETS.map((preset) => (
                 <button
                   key={preset.sector}
                   type="button"
+                  disabled={submitting}
                   onClick={() => applyPreset(preset)}
-                  className="px-2.5 py-1 text-xs rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 cursor-pointer"
+                  className="px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-200 bg-white hover:bg-slate-100 text-[#0F2740] transition-colors cursor-pointer disabled:opacity-50"
                 >
-                  {preset.sector}
+                  {preset.label}
                 </button>
               ))}
             </div>
@@ -223,100 +422,161 @@ export function SubmitReportPage({
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div>
-              <label htmlFor="report-location" className="block text-xs font-semibold text-slate-700 mb-1.5">
-                Location Name / Landmark <span className="text-red-600">*</span>
-              </label>
+              <div className="flex items-center justify-between mb-1.5">
+                <label
+                  htmlFor="report-location"
+                  className="text-xs font-semibold text-slate-700"
+                >
+                  Location Name / Landmark <span className="text-red-600">*</span>
+                </label>
+                <span className="text-[11px] font-mono text-slate-400 tabular-nums">
+                  {locationName.length}/140
+                </span>
+              </div>
               <input
                 id="report-location"
                 type="text"
                 required
+                maxLength={140}
                 value={locationName}
                 onChange={(e) => setLocationName(e.target.value)}
+                disabled={submitting}
                 placeholder="e.g., Cedar St & 4th Ave Crossing"
-                className="w-full px-3.5 py-2 text-sm bg-white border border-slate-200 rounded-md focus:outline-none focus:border-[#0F9488]"
+                className="w-full px-3.5 py-2.5 text-sm bg-white border border-slate-200 rounded-lg text-[#0F2740] placeholder:text-slate-400 focus:outline-none focus:border-[#0F9488] disabled:bg-slate-50"
               />
             </div>
 
             <div>
-              <label htmlFor="report-sector" className="block text-xs font-semibold text-slate-700 mb-1.5">
-                Operational Sector
+              <label
+                htmlFor="report-sector"
+                className="block text-xs font-semibold text-slate-700 mb-1.5"
+              >
+                Operational Sector{' '}
+                <span className="font-normal text-slate-400">(Optional · defaults to Field Submission)</span>
               </label>
               <input
                 id="report-sector"
                 type="text"
+                maxLength={80}
                 value={sector}
                 onChange={(e) => setSector(e.target.value)}
-                className="w-full px-3.5 py-2 text-sm bg-white border border-slate-200 rounded-md focus:outline-none focus:border-[#0F9488]"
+                disabled={submitting}
+                className="w-full px-3.5 py-2.5 text-sm bg-white border border-slate-200 rounded-lg text-[#0F2740] focus:outline-none focus:border-[#0F9488] disabled:bg-slate-50"
               />
             </div>
 
             <div>
-              <label htmlFor="report-lat" className="block text-xs font-semibold text-slate-700 mb-1.5">
-                Latitude
+              <label
+                htmlFor="report-lat"
+                className="block text-xs font-semibold text-slate-700 mb-1.5"
+              >
+                Latitude (Decimal, -90 to 90)
               </label>
               <input
                 id="report-lat"
                 type="number"
                 step="0.0001"
+                min={-90}
+                max={90}
                 value={latitude}
                 onChange={(e) => setLatitude(e.target.value)}
-                className="w-full px-3.5 py-2 text-sm font-mono tabular-nums bg-white border border-slate-200 rounded-md focus:outline-none focus:border-[#0F9488]"
+                disabled={submitting}
+                className="w-full px-3.5 py-2.5 text-sm font-mono tabular-nums bg-white border border-slate-200 rounded-lg text-[#0F2740] focus:outline-none focus:border-[#0F9488] disabled:bg-slate-50"
               />
             </div>
 
             <div>
-              <label htmlFor="report-lon" className="block text-xs font-semibold text-slate-700 mb-1.5">
-                Longitude
+              <label
+                htmlFor="report-lon"
+                className="block text-xs font-semibold text-slate-700 mb-1.5"
+              >
+                Longitude (Decimal, -180 to 180)
               </label>
               <input
                 id="report-lon"
                 type="number"
                 step="0.0001"
+                min={-180}
+                max={180}
                 value={longitude}
                 onChange={(e) => setLongitude(e.target.value)}
-                className="w-full px-3.5 py-2 text-sm font-mono tabular-nums bg-white border border-slate-200 rounded-md focus:outline-none focus:border-[#0F9488]"
+                disabled={submitting}
+                className="w-full px-3.5 py-2.5 text-sm font-mono tabular-nums bg-white border border-slate-200 rounded-lg text-[#0F2740] focus:outline-none focus:border-[#0F9488] disabled:bg-slate-50"
               />
             </div>
 
+            {/* Coordinate Feedback Hint */}
+            <div className="md:col-span-2 text-xs flex items-start gap-2 text-slate-600">
+              <Info className="w-3.5 h-3.5 text-slate-400 shrink-0 mt-0.5" aria-hidden="true" />
+              <span>
+                {!coordsValid ? (
+                  <span className="text-red-700 font-medium">
+                    Enter valid decimal latitude (-90..90) and longitude (-180..180).
+                  </span>
+                ) : coordsInDemoBasin ? (
+                  'Coordinates fall inside the DEMO Basin Grid and will plot directly on the tactical map.'
+                ) : (
+                  'Coordinates fall outside the DEMO Basin Grid — FloodLens will save your exact coordinates and list the incident cleanly in the out-of-bounds disclosure panel.'
+                )}
+              </span>
+            </div>
+
             <div className="md:col-span-2">
-              <label htmlFor="report-reporter" className="block text-xs font-semibold text-slate-700 mb-1.5">
-                Reporter Name or Unit
+              <label
+                htmlFor="report-reporter"
+                className="block text-xs font-semibold text-slate-700 mb-1.5"
+              >
+                Reporter Name or Unit{' '}
+                <span className="font-normal text-slate-400">(Optional · defaults to Field Reporter)</span>
               </label>
               <input
                 id="report-reporter"
                 type="text"
+                maxLength={80}
                 value={reportedBy}
                 onChange={(e) => setReportedBy(e.target.value)}
-                placeholder="e.g., Field Observer Unit 12"
-                className="w-full px-3.5 py-2 text-sm bg-white border border-slate-200 rounded-md focus:outline-none focus:border-[#0F9488]"
+                disabled={submitting}
+                placeholder="e.g., Field Observer Unit 12 or Community Volunteer"
+                className="w-full px-3.5 py-2.5 text-sm bg-white border border-slate-200 rounded-lg text-[#0F2740] placeholder:text-slate-400 focus:outline-none focus:border-[#0F9488] disabled:bg-slate-50"
               />
             </div>
           </div>
-        </div>
+        </section>
 
-        {/* Photographic Evidence Upload */}
-        <div className="p-6 space-y-4">
-          <div className="flex items-center justify-between gap-2">
+        {/* SECTION 03: Photographic Evidence & AI Advisory Option */}
+        <section aria-labelledby="intake-step-3" className="p-5 sm:p-6 space-y-4">
+          <div className="flex flex-wrap items-start justify-between gap-2">
             <div>
-              <h3 className="text-sm font-semibold text-[#0F2740]">Photographic Evidence</h3>
+              <h3 id="intake-step-3" className="text-sm sm:text-base font-bold text-[#0F2740]">
+                03. Photographic Evidence &amp; AI Screening{' '}
+                <span className="font-normal text-xs text-slate-400">(Optional)</span>
+              </h3>
               <p className="text-xs text-slate-500 mt-0.5">
-                JPEG, PNG, or WebP — resized client-side (max 1024px, optimized JPEG &le; 400 KB) for Firestore MVP storage
+                JPEG, PNG, or WebP (max 15 MB input) — optimized client-side to &le; 1024px and
+                &le; 400 KB JPEG before upload.
               </p>
             </div>
-            {evidenceImageDataUrl && (
-              <button
-                type="button"
-                onClick={() => {
-                  setEvidenceImageDataUrl(undefined);
-                  setEvidenceFileName('');
-                  setEvidenceMetaText('');
-                  if (fileInputRef.current) fileInputRef.current.value = '';
-                }}
-                className="inline-flex items-center gap-1.5 text-xs font-medium text-red-700 hover:text-red-800 cursor-pointer"
-              >
-                <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>Remove image</span>
-              </button>
+            {evidenceImageDataUrl && !optimizingImage && (
+              <div className="flex items-center gap-3">
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => fileInputRef.current?.click()}
+                  className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#0F9488] hover:text-[#0D7F75] cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Replace</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={clearEvidenceImage}
+                  className="inline-flex items-center gap-1.5 text-xs font-semibold text-red-700 hover:text-red-800 cursor-pointer disabled:opacity-50"
+                >
+                  <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Remove</span>
+                </button>
+              </div>
             )}
           </div>
 
@@ -325,115 +585,176 @@ export function SubmitReportPage({
             type="file"
             accept="image/jpeg,image/png,image/webp"
             onChange={handleImageChange}
+            disabled={submitting || optimizingImage}
             className="hidden"
             id="evidence-upload-input"
           />
 
           {optimizingImage ? (
-            <div className="flex flex-col items-center justify-center border border-dashed border-slate-300 rounded-lg p-8 bg-slate-50 text-center">
-              <Loader2 className="w-7 h-7 text-[#0F9488] animate-spin mb-2" aria-hidden="true" />
-              <span className="text-sm font-medium text-[#0F2740]">
-                Resizing and optimizing photograph...
+            <div
+              role="status"
+              aria-live="polite"
+              className="flex flex-col items-center justify-center border border-dashed border-[#0F9488]/60 rounded-xl p-8 bg-[#F0FDFA]/70 text-center space-y-1.5"
+            >
+              <Loader2 className="w-7 h-7 text-[#0F9488] animate-spin" aria-hidden="true" />
+              <span className="text-sm font-semibold text-[#0F2740]">
+                Optimizing photograph in browser...
               </span>
-              <span className="text-xs text-slate-500 mt-1">
-                Target output &le; 400 KB JPEG
+              <span className="text-xs text-slate-600 truncate max-w-full">
+                {optimizingFileName} · resizing to &le; 1024px and compressing to &le; 400 KB JPEG
               </span>
             </div>
           ) : !evidenceImageDataUrl ? (
             <label
               htmlFor="evidence-upload-input"
-              className="flex flex-col items-center justify-center border border-dashed border-slate-300 rounded-lg p-8 bg-slate-50 hover:bg-slate-100/70 transition-colors cursor-pointer text-center"
+              className={`flex flex-col items-center justify-center border border-dashed border-slate-300 rounded-xl p-7 sm:p-8 bg-[#F8FAFC] hover:bg-slate-100/80 transition-colors text-center ${
+                submitting ? 'opacity-60 pointer-events-none' : 'cursor-pointer'
+              }`}
             >
-              <ImagePlus className="w-8 h-8 text-slate-400 mb-2" aria-hidden="true" />
-              <span className="text-sm font-medium text-[#0F2740]">
-                Click to attach field photograph
+              <div className="w-11 h-11 rounded-lg bg-white border border-slate-200 flex items-center justify-center mb-2.5">
+                <ImagePlus className="w-5 h-5 text-[#0F9488]" aria-hidden="true" />
+              </div>
+              <span className="text-sm font-semibold text-[#0F2740]">
+                Click to attach a field photograph
               </span>
               <span className="text-xs text-slate-500 mt-1">
-                Optional — text-only reports remain supported
+                Optional — text-only reports remain fully supported
               </span>
             </label>
           ) : (
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-start">
-              <img
-                src={evidenceImageDataUrl}
-                alt="Uploaded evidence preview"
-                className="w-full h-44 object-cover rounded-md border border-slate-200"
-              />
-              <div className="space-y-2">
-                <p className="text-xs font-mono text-slate-700 truncate">
-                  Attached: {evidenceFileName}
-                </p>
-                {evidenceMetaText && (
-                  <p className="text-xs text-[#0F9488] font-medium">
-                    {evidenceMetaText}
-                  </p>
-                )}
-                <label htmlFor="evidence-caption" className="block text-xs font-semibold text-slate-700">
-                  Photo Caption / Viewing Angle
-                </label>
-                <input
-                  id="evidence-caption"
-                  type="text"
-                  value={evidenceCaption}
-                  onChange={(e) => setEvidenceCaption(e.target.value)}
-                  placeholder="e.g., Looking north toward rail bridge pillar"
-                  className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-md focus:outline-none focus:border-[#0F9488]"
+            <div className="grid grid-cols-1 sm:grid-cols-12 gap-4 items-start rounded-xl border border-slate-200/90 bg-[#F8FAFC] p-3.5">
+              <div className="sm:col-span-5 rounded-lg overflow-hidden bg-[#0B1D30] border border-[#173A59]">
+                <img
+                  src={evidenceImageDataUrl}
+                  alt="Optimized field evidence preview"
+                  className="w-full h-44 object-cover"
                 />
+              </div>
+              <div className="sm:col-span-7 space-y-3 min-w-0">
+                <div className="space-y-1">
+                  <p className="text-xs font-mono font-semibold text-[#0F2740] truncate">
+                    {evidenceFileName}
+                  </p>
+                  {evidenceMetaText && (
+                    <p className="text-xs font-medium text-[#0F766E] tabular-nums">
+                      {evidenceMetaText}
+                    </p>
+                  )}
+                </div>
+
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label
+                      htmlFor="evidence-caption"
+                      className="text-xs font-semibold text-slate-700"
+                    >
+                      Photo Caption / Viewing Angle{' '}
+                      <span className="font-normal text-slate-400">(Optional)</span>
+                    </label>
+                    <span className="text-[11px] font-mono text-slate-400 tabular-nums">
+                      {evidenceCaption.length}/180
+                    </span>
+                  </div>
+                  <input
+                    id="evidence-caption"
+                    type="text"
+                    maxLength={180}
+                    value={evidenceCaption}
+                    onChange={(e) => setEvidenceCaption(e.target.value)}
+                    disabled={submitting}
+                    placeholder="e.g., Looking north toward rail bridge pillar"
+                    className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-[#0F9488] disabled:bg-slate-50"
+                  />
+                </div>
               </div>
             </div>
           )}
 
-          {errorMessage && (
-            <p className="text-xs font-medium text-red-700 bg-red-50 border border-red-200 rounded-md px-3 py-2" role="alert">
-              {errorMessage}
-            </p>
+          {imageError && (
+            <div
+              role="alert"
+              className="flex items-start gap-2.5 text-xs font-medium text-red-800 bg-red-50 border border-red-200 rounded-lg px-3.5 py-2.5"
+            >
+              <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" aria-hidden="true" />
+              <span>{imageError}</span>
+            </div>
           )}
 
-          <label className="flex items-start gap-2.5 pt-2 cursor-pointer">
+          {/* Optional Server-Side Gemini Advisory Analysis */}
+          <label className="flex items-start gap-3 p-3.5 rounded-lg bg-[#F8FAFC] border border-slate-200/80 cursor-pointer">
             <input
               type="checkbox"
               checked={runAiAnalysis}
               onChange={(e) => setRunAiAnalysis(e.target.checked)}
+              disabled={submitting}
               className="mt-0.5 rounded border-slate-300 text-[#0F9488] focus:ring-[#0F9488]"
             />
             <span className="text-xs text-slate-700 leading-relaxed">
-              <span className="font-semibold text-[#0F2740]">
-                Run server-side Gemini multimodal analysis on submit
-              </span>{' '}
-              —{' '}
-              {geminiConfigured
-                ? 'Gemini API is active on the server and will inspect the text and image.'
-                : 'Requires GEMINI_API_KEY in server Secrets; report will still be saved if unconfigured.'}
+              <span className="inline-flex items-center gap-1.5 font-semibold text-[#0F2740]">
+                <Cpu className="w-3.5 h-3.5 text-[#0F9488]" aria-hidden="true" />
+                <span>Run server-side Gemini multimodal advisory analysis on submit</span>
+              </span>
+              <span className="block text-slate-500 mt-0.5">
+                {geminiConfigured
+                  ? 'Gemini API is active on the server and will generate advisory hazard notes. Human verification is still required.'
+                  : 'Requires GEMINI_KEY_API or GEMINI_API_KEY in server Secrets. Your report will still be saved if AI is unavailable.'}
+              </span>
             </span>
           </label>
-        </div>
+        </section>
 
-        {/* Footer Actions */}
-        <div className="p-6 bg-slate-50/70 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-          {errorMessage ? (
-            <p className="text-xs font-medium text-red-700">{errorMessage}</p>
-          ) : (
-            <span className="text-xs text-slate-500">
-              Fields marked with <span className="text-red-600">*</span> are required.
-            </span>
+        {/* Submission Feedback & Footer Actions */}
+        <div className="p-5 sm:p-6 bg-[#F8FAFC] space-y-4">
+          {submitError && (
+            <div
+              role="alert"
+              className="flex items-start gap-2.5 text-xs sm:text-sm font-medium text-red-900 bg-red-50 border border-red-200 rounded-lg px-4 py-3"
+            >
+              <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" aria-hidden="true" />
+              <span>{submitError}</span>
+            </div>
           )}
 
-          <div className="flex items-center justify-end gap-3 shrink-0">
-            <button
-              type="button"
-              onClick={onCancel}
-              className="px-4 py-2 rounded-md border border-slate-200 bg-white hover:bg-slate-50 text-sm font-medium text-slate-700 cursor-pointer"
+          {submitSuccess && (
+            <div
+              role="status"
+              className="flex items-start gap-2.5 text-xs sm:text-sm font-medium text-emerald-900 bg-emerald-50 border border-emerald-200 rounded-lg px-4 py-3"
             >
-              Cancel
-            </button>
-            <button
-              type="submit"
-              disabled={submitting || optimizingImage}
-              className="inline-flex items-center gap-2 px-5 py-2 rounded-md bg-[#0F9488] hover:bg-[#0D7F75] disabled:opacity-60 text-white text-sm font-medium transition-colors cursor-pointer"
-            >
-              {submitting && <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />}
-              <span>{submitting ? 'Submitting Report...' : 'Submit Incident Report'}</span>
-            </button>
+              <CheckCircle2 className="w-4 h-4 text-[#15803D] shrink-0 mt-0.5" aria-hidden="true" />
+              <span>{submitSuccess}</span>
+            </div>
+          )}
+
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <p className="text-xs text-slate-500">
+              Submitted reports are saved as <strong className="text-[#0F2740]">Unverified</strong>{' '}
+              and screened automatically for nearby duplicates.
+            </p>
+
+            <div className="flex items-center justify-end gap-3 shrink-0">
+              <button
+                type="button"
+                onClick={onCancel}
+                disabled={submitting}
+                className="px-4 py-2.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-50 text-sm font-semibold text-slate-700 transition-colors cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={submitting || optimizingImage}
+                className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg bg-[#0F9488] hover:bg-[#0D7F75] disabled:opacity-60 text-white text-sm font-semibold transition-colors cursor-pointer whitespace-nowrap"
+              >
+                {submitting && <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />}
+                <span>
+                  {submitting
+                    ? 'Submitting Report...'
+                    : optimizingImage
+                      ? 'Optimizing Photo...'
+                      : 'Submit Incident Report'}
+                </span>
+              </button>
+            </div>
           </div>
         </div>
       </form>

@@ -1,10 +1,20 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
-import { ArrowUpRight, CheckCircle2, ClipboardCheck, Loader2 } from 'lucide-react';
+import {
+  ArrowUpRight,
+  CheckCircle2,
+  ClipboardCheck,
+  Cpu,
+  Loader2,
+  Radio,
+  Search,
+  X,
+} from 'lucide-react';
 import { DuplicateAssessmentPanel } from '../components/DuplicateAssessmentPanel.tsx';
 import { EvidenceImage } from '../components/EvidenceImage.tsx';
 import {
   DuplicateStatusIndicator,
   formatRelativeTime,
+  RecordOriginIndicator,
   ReviewStatusIndicator,
   SeverityIndicator,
 } from '../components/SeverityIndicator.tsx';
@@ -24,6 +34,27 @@ interface ReviewCenterPageProps {
   onSubmitDuplicateReview: (id: string, payload: DuplicateReviewPayload) => Promise<void>;
 }
 
+type QueueViewMode = 'pending' | 'verified' | 'dismissed' | 'duplicates' | 'all';
+type OriginFilter = 'all' | 'field' | 'demo';
+
+const SEVERITY_RANK: Record<SeverityLevel, number> = {
+  critical: 4,
+  high: 3,
+  medium: 2,
+  low: 1,
+};
+
+const REVIEW_STATUS_CHOICES: Array<{
+  value: ReviewStatus;
+  label: string;
+  helper: string;
+}> = [
+  { value: 'unverified', label: 'Unverified', helper: 'Awaiting initial triage' },
+  { value: 'in_review', label: 'In Review', helper: 'Active corroboration' },
+  { value: 'verified', label: 'Verified', helper: 'Confirmed operational' },
+  { value: 'dismissed', label: 'Dismissed', helper: 'Rejected / not actionable' },
+];
+
 export function ReviewCenterPage({
   incidents,
   initialSelectedId,
@@ -31,25 +62,66 @@ export function ReviewCenterPage({
   onUpdateReview,
   onSubmitDuplicateReview,
 }: ReviewCenterPageProps) {
-  const [queueMode, setQueueMode] = useState<'pending' | 'duplicates' | 'all'>('pending');
+  const [queueMode, setQueueMode] = useState<QueueViewMode>('pending');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [originFilter, setOriginFilter] = useState<OriginFilter>('all');
+  const [severityFilter, setSeverityFilter] = useState<SeverityLevel | 'all'>('all');
   const [selectedId, setSelectedId] = useState<string | null>(initialSelectedId);
 
-  const possibleDuplicateCount = useMemo(
-    () => incidents.filter((i) => i.duplicateAssessment?.status === 'possible_duplicate').length,
-    [incidents]
-  );
+  const counts = useMemo(() => {
+    const pending = incidents.filter(
+      (i) => i.reviewStatus === 'unverified' || i.reviewStatus === 'in_review'
+    ).length;
+    const verified = incidents.filter((i) => i.reviewStatus === 'verified').length;
+    const dismissed = incidents.filter((i) => i.reviewStatus === 'dismissed').length;
+    const duplicates = incidents.filter(
+      (i) => i.duplicateAssessment?.status === 'possible_duplicate'
+    ).length;
+    const demo = incidents.filter((i) => i.isDemo).length;
+    const field = incidents.length - demo;
+    return { pending, verified, dismissed, duplicates, demo, field };
+  }, [incidents]);
 
   const queueList = useMemo(() => {
-    const items =
-      queueMode === 'pending'
-        ? incidents.filter((i) => i.reviewStatus === 'unverified' || i.reviewStatus === 'in_review')
-        : queueMode === 'duplicates'
-          ? incidents.filter((i) => i.duplicateAssessment?.status === 'possible_duplicate')
-          : incidents;
-    return [...items].sort(
-      (a, b) => new Date(b.reportedAt).getTime() - new Date(a.reportedAt).getTime()
-    );
-  }, [incidents, queueMode]);
+    const q = searchQuery.trim().toLowerCase();
+    const filtered = incidents.filter((inc) => {
+      if (
+        queueMode === 'pending' &&
+        inc.reviewStatus !== 'unverified' &&
+        inc.reviewStatus !== 'in_review'
+      ) {
+        return false;
+      }
+      if (queueMode === 'verified' && inc.reviewStatus !== 'verified') return false;
+      if (queueMode === 'dismissed' && inc.reviewStatus !== 'dismissed') return false;
+      if (
+        queueMode === 'duplicates' &&
+        inc.duplicateAssessment?.status !== 'possible_duplicate'
+      ) {
+        return false;
+      }
+      if (originFilter === 'field' && inc.isDemo) return false;
+      if (originFilter === 'demo' && !inc.isDemo) return false;
+      if (severityFilter !== 'all' && inc.severity !== severityFilter) return false;
+      if (!q) return true;
+      return (
+        inc.id.toLowerCase().includes(q) ||
+        inc.title.toLowerCase().includes(q) ||
+        inc.locationName.toLowerCase().includes(q) ||
+        inc.sector.toLowerCase().includes(q) ||
+        inc.reportedBy.toLowerCase().includes(q)
+      );
+    });
+
+    // Prioritize higher severity first inside pending/duplicates queues, then newest
+    return [...filtered].sort((a, b) => {
+      if (queueMode === 'pending' || queueMode === 'duplicates') {
+        const sevDiff = SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity];
+        if (sevDiff !== 0) return sevDiff;
+      }
+      return new Date(b.reportedAt).getTime() - new Date(a.reportedAt).getTime();
+    });
+  }, [incidents, queueMode, originFilter, severityFilter, searchQuery]);
 
   const activeIncident =
     incidents.find((i) => i.id === selectedId) ?? queueList[0] ?? incidents[0] ?? null;
@@ -70,8 +142,10 @@ export function ReviewCenterPage({
     if (initialSelectedId) {
       setSelectedId(initialSelectedId);
       const target = incidents.find((i) => i.id === initialSelectedId);
-      if (target && target.reviewStatus !== 'unverified' && target.reviewStatus !== 'in_review') {
-        setQueueMode('all');
+      if (target) {
+        if (target.reviewStatus === 'verified') setQueueMode('verified');
+        else if (target.reviewStatus === 'dismissed') setQueueMode('dismissed');
+        else setQueueMode('pending');
       }
     }
     // Only jump selection when initialSelectedId explicitly changes
@@ -94,6 +168,13 @@ export function ReviewCenterPage({
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (!activeIncident) return;
+
+    const trimmedReviewer = reviewerName.trim();
+    if (!trimmedReviewer) {
+      setErrorMessage('Reviewer name is required to record a verification decision.');
+      return;
+    }
+
     setSaving(true);
     setSaveMessage(null);
     setErrorMessage(null);
@@ -101,10 +182,12 @@ export function ReviewCenterPage({
       await onUpdateReview(activeIncident.id, {
         reviewStatus,
         severity,
-        reviewerName: reviewerName.trim() || 'Operations Reviewer',
+        reviewerName: trimmedReviewer,
         reviewerNotes: reviewerNotes.trim(),
       });
-      setSaveMessage(`Verification record updated for ${activeIncident.id}.`);
+      setSaveMessage(
+        `Verification decision saved for ${activeIncident.id} (${reviewStatus.replace('_', ' ')} · ${severity}).`
+      );
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'Failed to save verification update.');
     } finally {
@@ -112,288 +195,517 @@ export function ReviewCenterPage({
     }
   };
 
-  return (
-    <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 items-start">
-      {/* Left Queue List */}
-      <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-        <div className="p-4 border-b border-slate-200 space-y-3">
-          <div className="flex items-center justify-between">
-            <h2 className="text-base font-semibold text-[#0F2740]">Verification Queue</h2>
-            <span className="text-xs font-mono tabular-nums text-slate-500">
-              {queueList.length} shown
-            </span>
-          </div>
+  const hasSubFilters =
+    searchQuery.trim() !== '' || originFilter !== 'all' || severityFilter !== 'all';
 
-          <div className="grid grid-cols-3 gap-1 p-1 bg-slate-100 rounded-md">
-            <button
-              type="button"
-              onClick={() => setQueueMode('pending')}
-              className={`py-1.5 px-2 text-xs font-medium rounded transition-colors cursor-pointer ${
-                queueMode === 'pending'
-                  ? 'bg-white text-[#0F2740] shadow-xs'
-                  : 'text-slate-600 hover:text-[#0F2740]'
-              }`}
-            >
-              Needs Review
-            </button>
-            <button
-              type="button"
-              onClick={() => setQueueMode('duplicates')}
-              className={`py-1.5 px-2 text-xs font-medium rounded transition-colors cursor-pointer ${
-                queueMode === 'duplicates'
-                  ? 'bg-white text-[#0F2740] shadow-xs'
-                  : 'text-slate-600 hover:text-[#0F2740]'
-              }`}
-            >
-              Duplicates ({possibleDuplicateCount})
-            </button>
-            <button
-              type="button"
-              onClick={() => setQueueMode('all')}
-              className={`py-1.5 px-2 text-xs font-medium rounded transition-colors cursor-pointer ${
-                queueMode === 'all'
-                  ? 'bg-white text-[#0F2740] shadow-xs'
-                  : 'text-slate-600 hover:text-[#0F2740]'
-              }`}
-            >
-              All Records
-            </button>
-          </div>
+  return (
+    <div className="space-y-5 min-w-0">
+      {/* Review Queue Executive Summary Strip */}
+      <section
+        aria-label="Human review queue summary"
+        className="bg-white border border-slate-200/90 rounded-xl px-4 sm:px-5 py-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3"
+      >
+        <div className="min-w-0">
+          <h2 className="text-base sm:text-lg font-bold text-[#0F2740]">
+            Human Verification Workbench
+          </h2>
+          <p className="text-xs sm:text-sm text-slate-500 mt-0.5">
+            Corroborate field reports, review Gemini advisory output, and record authoritative
+            operational statuses.
+          </p>
         </div>
 
-        {queueList.length > 0 ? (
-          <ul className="divide-y divide-slate-100 max-h-[640px] overflow-y-auto">
-            {queueList.map((inc) => {
-              const isSelected = activeIncident?.id === inc.id;
-              return (
-                <li key={inc.id}>
-                  <button
-                    type="button"
-                    onClick={() => setSelectedId(inc.id)}
-                    className={`w-full text-left p-4 transition-colors cursor-pointer ${
-                      isSelected ? 'bg-teal-50/70' : 'hover:bg-slate-50'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-2 text-xs text-slate-500">
-                      <span className="font-mono font-medium text-slate-700">
-                        {inc.id}
-                        {inc.isDemo ? ' · DEMO' : ''}
-                      </span>
-                      <span className="tabular-nums">{formatRelativeTime(inc.reportedAt)}</span>
-                    </div>
-                    <p className="mt-1 text-sm font-medium text-[#0F2740] line-clamp-2">
-                      {inc.title}
-                    </p>
-                    <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                      <SeverityIndicator severity={inc.severity} />
-                      <ReviewStatusIndicator status={inc.reviewStatus} />
-                      {inc.duplicateAssessment &&
-                        inc.duplicateAssessment.status !== 'none' && (
-                          <DuplicateStatusIndicator status={inc.duplicateAssessment.status} />
-                        )}
-                    </div>
-                  </button>
-                </li>
-              );
-            })}
-          </ul>
-        ) : (
-          <div className="p-8 text-center">
-            <CheckCircle2 className="w-8 h-8 text-emerald-600 mx-auto mb-2" aria-hidden="true" />
-            <p className="text-sm font-medium text-[#0F2740]">
-              {queueMode === 'duplicates'
-                ? 'No unresolved duplicate flags'
-                : 'All pending items reviewed'}
-            </p>
-            <p className="text-xs text-slate-500 mt-1">
-              Switch to "All Records" above to inspect verified, dismissed, or reviewed reports.
-            </p>
-          </div>
-        )}
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-slate-600 tabular-nums shrink-0">
+          <span>
+            <strong className="font-semibold text-[#0F2740]">{counts.pending}</strong> Pending
+          </span>
+          <span className="text-slate-300" aria-hidden="true">
+            ·
+          </span>
+          <span>
+            <strong className="font-semibold text-[#15803D]">{counts.verified}</strong> Verified
+          </span>
+          <span className="text-slate-300" aria-hidden="true">
+            ·
+          </span>
+          <span>
+            <strong className="font-semibold text-slate-600">{counts.dismissed}</strong> Dismissed
+          </span>
+          <span className="text-slate-300" aria-hidden="true">
+            ·
+          </span>
+          <span className="inline-flex items-center gap-1">
+            <Radio className="w-3.5 h-3.5 text-[#0F9488]" aria-hidden="true" />
+            <strong className="font-semibold text-[#0F766E]">{counts.field}</strong> Field /{' '}
+            {counts.demo} DEMO
+          </span>
+        </div>
       </section>
 
-      {/* Right Verification Workbench */}
-      <section className="lg:col-span-2 bg-white border border-slate-200 rounded-lg p-6">
-        {activeIncident ? (
-          <div className="space-y-6">
-            <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4 border-b border-slate-100 pb-4">
-              <div>
-                <div className="text-xs font-mono text-slate-500 flex items-center gap-1.5">
-                  <span>{activeIncident.id}</span>
-                  {activeIncident.isDemo && (
-                    <>
-                      <span aria-hidden="true">·</span>
-                      <span className="font-semibold text-slate-700">DEMO</span>
-                    </>
-                  )}
-                  <span aria-hidden="true">·</span>
-                  <span>{activeIncident.locationName}</span>
-                </div>
-                <h2 className="mt-1 text-lg font-bold text-[#0F2740]">
-                  {activeIncident.title}
-                </h2>
-              </div>
-
-              <button
-                type="button"
-                onClick={() => onSelectIncident(activeIncident.id)}
-                className="inline-flex items-center gap-1.5 text-sm font-medium text-[#0F9488] hover:text-[#0D7F75] whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <span>Open Full Details</span>
-                <ArrowUpRight className="w-4 h-4" aria-hidden="true" />
-              </button>
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-              <EvidenceImage
-                src={activeIncident.evidenceImageUrl}
-                alt={activeIncident.title}
-                className="w-full h-52 object-cover"
-              />
-              <div className="space-y-3 text-sm">
-                <div className="flex flex-wrap items-center gap-2">
-                  <SeverityIndicator severity={activeIncident.severity} />
-                  <ReviewStatusIndicator status={activeIncident.reviewStatus} />
-                </div>
-                <p className="text-slate-700 leading-relaxed">{activeIncident.description}</p>
-                <div className="text-xs text-slate-500 pt-1">
-                  Reporter: <span className="text-slate-700 font-medium">{activeIncident.reportedBy}</span>
-                </div>
-                {activeIncident.aiAnalysis && (
-                  <div className="p-3 rounded-md bg-slate-50 border border-slate-200 text-xs space-y-1">
-                    <div className="font-semibold text-[#0F2740]">
-                      Gemini Summary ({activeIncident.aiAnalysis.confidenceLevel} confidence)
-                    </div>
-                    <p className="text-slate-600">{activeIncident.aiAnalysis.summary}</p>
-                  </div>
-                )}
-              </div>
-            </div>
-
-            <form onSubmit={handleSubmit} className="border-t border-slate-200 pt-5 space-y-4">
-              <div className="flex items-center gap-2">
-                <ClipboardCheck className="w-4 h-4 text-[#0F9488]" aria-hidden="true" />
-                <h3 className="text-base font-semibold text-[#0F2740]">
-                  Human Verification Decision
-                </h3>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                <div>
-                  <label
-                    htmlFor="review-status"
-                    className="block text-xs font-medium text-slate-700 mb-1"
-                  >
-                    Verification Status
-                  </label>
-                  <select
-                    id="review-status"
-                    value={reviewStatus}
-                    onChange={(e) => setReviewStatus(e.target.value as ReviewStatus)}
-                    className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-md focus:outline-none focus:border-[#0F9488]"
-                  >
-                    <option value="unverified">Unverified</option>
-                    <option value="in_review">In Review</option>
-                    <option value="verified">Verified</option>
-                    <option value="dismissed">Dismissed</option>
-                  </select>
-                </div>
-
-                <div>
-                  <label
-                    htmlFor="review-severity"
-                    className="block text-xs font-medium text-slate-700 mb-1"
-                  >
-                    Verified Severity
-                  </label>
-                  <select
-                    id="review-severity"
-                    value={severity}
-                    onChange={(e) => setSeverity(e.target.value as SeverityLevel)}
-                    className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-md focus:outline-none focus:border-[#0F9488]"
-                  >
-                    <option value="critical">Critical</option>
-                    <option value="high">High</option>
-                    <option value="medium">Medium</option>
-                    <option value="low">Low</option>
-                  </select>
-                </div>
-
-                <div>
-                  <label
-                    htmlFor="reviewer-name"
-                    className="block text-xs font-medium text-slate-700 mb-1"
-                  >
-                    Reviewer Attribution
-                  </label>
-                  <input
-                    id="reviewer-name"
-                    type="text"
-                    value={reviewerName}
-                    onChange={(e) => setReviewerName(e.target.value)}
-                    required
-                    className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-md focus:outline-none focus:border-[#0F9488]"
-                  />
-                </div>
-              </div>
-
-              <div>
-                <label
-                  htmlFor="reviewer-notes"
-                  className="block text-xs font-medium text-slate-700 mb-1"
-                >
-                  Verification Notes &amp; Corroboration Evidence
-                </label>
-                <textarea
-                  id="reviewer-notes"
-                  rows={3}
-                  value={reviewerNotes}
-                  onChange={(e) => setReviewerNotes(e.target.value)}
-                  placeholder="Document gauge corroboration, visual confirmation, or reason for status change..."
-                  className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-md focus:outline-none focus:border-[#0F9488]"
-                />
-              </div>
-
-              {saveMessage && (
-                <p className="text-xs font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-md px-3 py-2">
-                  {saveMessage}
-                </p>
-              )}
-              {errorMessage && (
-                <p className="text-xs font-medium text-red-700 bg-red-50 border border-red-200 rounded-md px-3 py-2">
-                  {errorMessage}
-                </p>
-              )}
-
-              <div className="flex items-center justify-end gap-3">
+      {/* Main Split: Prioritized Queue (Left) + Workbench (Right) */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        {/* Left: Prioritized Verification Queue */}
+        <section
+          aria-label="Prioritized verification queue"
+          className="lg:col-span-5 xl:col-span-4 bg-white border border-slate-200/90 rounded-xl overflow-hidden"
+        >
+          <div className="p-4 border-b border-slate-200/80 space-y-3">
+            {/* Status View Tabs */}
+            <div
+              className="flex flex-wrap gap-1 p-1 bg-slate-100 rounded-lg"
+              role="group"
+              aria-label="Review status views"
+            >
+              {(
+                [
+                  { id: 'pending', label: `Pending (${counts.pending})` },
+                  { id: 'verified', label: `Verified (${counts.verified})` },
+                  { id: 'dismissed', label: `Dismissed (${counts.dismissed})` },
+                  { id: 'duplicates', label: `Duplicates (${counts.duplicates})` },
+                  { id: 'all', label: `All (${incidents.length})` },
+                ] as const
+              ).map((tab) => (
                 <button
-                  type="submit"
-                  disabled={saving}
-                  className="inline-flex items-center gap-2 px-5 py-2.5 rounded-md bg-[#0F9488] hover:bg-[#0D7F75] disabled:opacity-60 text-white text-sm font-medium transition-colors cursor-pointer"
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setQueueMode(tab.id)}
+                  aria-pressed={queueMode === tab.id}
+                  className={`px-2.5 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap tabular-nums cursor-pointer ${
+                    queueMode === tab.id
+                      ? 'bg-[#0F2740] text-white'
+                      : 'text-slate-600 hover:text-[#0F2740]'
+                  }`}
                 >
-                  {saving && <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />}
-                  <span>{saving ? 'Saving Decision...' : 'Save Verification Status'}</span>
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+
+            {/* Queue Search */}
+            <div className="relative">
+              <label htmlFor="review-queue-search" className="sr-only">
+                Search review queue
+              </label>
+              <Search
+                className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                aria-hidden="true"
+              />
+              <input
+                id="review-queue-search"
+                type="search"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search ID, title, location, reporter..."
+                className="w-full pl-8 pr-8 py-2 text-xs bg-[#F8FAFC] border border-slate-200 rounded-lg text-[#0F2740] placeholder:text-slate-400 focus:outline-none focus:bg-white focus:border-[#0F9488]"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery('')}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+                  aria-label="Clear review queue search"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+
+            {/* Origin & Severity Compact Filters */}
+            <div className="grid grid-cols-2 gap-2">
+              <select
+                value={originFilter}
+                onChange={(e) => setOriginFilter(e.target.value as OriginFilter)}
+                aria-label="Filter review queue by origin"
+                className="w-full px-2.5 py-1.5 text-xs font-medium bg-white border border-slate-200 rounded-lg text-[#0F2740] focus:outline-none focus:border-[#0F9488]"
+              >
+                <option value="all">All Origins</option>
+                <option value="field">Field Reports</option>
+                <option value="demo">DEMO Records</option>
+              </select>
+
+              <select
+                value={severityFilter}
+                onChange={(e) => setSeverityFilter(e.target.value as SeverityLevel | 'all')}
+                aria-label="Filter review queue by severity"
+                className="w-full px-2.5 py-1.5 text-xs font-medium bg-white border border-slate-200 rounded-lg text-[#0F2740] focus:outline-none focus:border-[#0F9488]"
+              >
+                <option value="all">All Severities</option>
+                <option value="critical">Critical</option>
+                <option value="high">High</option>
+                <option value="medium">Medium</option>
+                <option value="low">Low</option>
+              </select>
+            </div>
+
+            <div className="flex items-center justify-between text-[11px] text-slate-500 tabular-nums">
+              <span>
+                {queueList.length} incident{queueList.length === 1 ? '' : 's'} shown
+                {queueMode === 'pending' ? ' · severity prioritized' : ''}
+              </span>
+              {hasSubFilters && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchQuery('');
+                    setOriginFilter('all');
+                    setSeverityFilter('all');
+                  }}
+                  className="font-semibold text-[#0F9488] hover:text-[#0D7F75] cursor-pointer"
+                >
+                  Clear filters
+                </button>
+              )}
+            </div>
+          </div>
+
+          {queueList.length > 0 ? (
+            <ul className="divide-y divide-slate-100 max-h-[680px] overflow-y-auto fl-scroll">
+              {queueList.map((inc) => {
+                const isSelected = activeIncident?.id === inc.id;
+                return (
+                  <li key={inc.id}>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedId(inc.id)}
+                      aria-current={isSelected ? 'true' : undefined}
+                      className={`w-full text-left p-4 transition-colors cursor-pointer space-y-1.5 ${
+                        isSelected
+                          ? 'bg-[#F0FDFA] ring-1 ring-inset ring-[#0F9488]/40'
+                          : 'hover:bg-[#F8FAFC]'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2 text-xs text-slate-500">
+                        <span className="flex items-center gap-1.5 min-w-0">
+                          <span className="font-mono font-semibold text-[#0F2740]">
+                            {inc.id}
+                          </span>
+                          <span className="text-slate-300" aria-hidden="true">
+                            ·
+                          </span>
+                          <RecordOriginIndicator isDemo={inc.isDemo} />
+                        </span>
+                        <span className="tabular-nums shrink-0">
+                          {formatRelativeTime(inc.reportedAt)}
+                        </span>
+                      </div>
+
+                      <p className="text-sm font-semibold text-[#0F2740] line-clamp-2 leading-snug">
+                        {inc.title}
+                      </p>
+
+                      <p className="text-xs text-slate-500 truncate">{inc.locationName}</p>
+
+                      <div className="pt-1 flex flex-wrap items-center gap-x-3 gap-y-1">
+                        <SeverityIndicator severity={inc.severity} />
+                        <ReviewStatusIndicator status={inc.reviewStatus} />
+                        {inc.duplicateAssessment &&
+                          inc.duplicateAssessment.status !== 'none' && (
+                            <DuplicateStatusIndicator
+                              status={inc.duplicateAssessment.status}
+                            />
+                          )}
+                      </div>
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          ) : (
+            <div className="p-8 text-center space-y-1.5">
+              <CheckCircle2 className="w-7 h-7 text-[#15803D] mx-auto" aria-hidden="true" />
+              <p className="text-sm font-semibold text-[#0F2740]">
+                {hasSubFilters
+                  ? 'No incidents match active filters'
+                  : queueMode === 'duplicates'
+                    ? 'No unresolved duplicate flags'
+                    : queueMode === 'pending'
+                      ? 'All pending incidents reviewed'
+                      : `No ${queueMode} records found`}
+              </p>
+              <p className="text-xs text-slate-500">
+                Switch status views or clear filters above to inspect other incidents.
+              </p>
+            </div>
+          )}
+        </section>
+
+        {/* Right: Active Incident Review Workbench */}
+        <section
+          aria-label="Human verification decision workbench"
+          className="lg:col-span-7 xl:col-span-8 bg-white border border-slate-200/90 rounded-xl overflow-hidden"
+        >
+          {activeIncident ? (
+            <div className="divide-y divide-slate-200/80">
+              {/* Workbench Header */}
+              <div className="p-5 sm:p-6 flex flex-col sm:flex-row sm:items-start justify-between gap-4">
+                <div className="space-y-1.5 min-w-0">
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500">
+                    <span className="font-mono font-semibold text-[#0F2740]">
+                      {activeIncident.id}
+                    </span>
+                    <span className="text-slate-300" aria-hidden="true">
+                      ·
+                    </span>
+                    <RecordOriginIndicator isDemo={activeIncident.isDemo} />
+                    <span className="text-slate-300" aria-hidden="true">
+                      ·
+                    </span>
+                    <span>{activeIncident.locationName}</span>
+                  </div>
+                  <h3 className="text-lg sm:text-xl font-bold text-[#0F2740] leading-snug">
+                    {activeIncident.title}
+                  </h3>
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 pt-0.5">
+                    <SeverityIndicator severity={activeIncident.severity} />
+                    <ReviewStatusIndicator status={activeIncident.reviewStatus} />
+                    {activeIncident.duplicateAssessment &&
+                      activeIncident.duplicateAssessment.status !== 'none' && (
+                        <DuplicateStatusIndicator
+                          status={activeIncident.duplicateAssessment.status}
+                        />
+                      )}
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => onSelectIncident(activeIncident.id)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs sm:text-sm font-semibold text-[#0F9488] whitespace-nowrap shrink-0 cursor-pointer self-start"
+                >
+                  <span>Full Evidence &amp; Details</span>
+                  <ArrowUpRight className="w-4 h-4" aria-hidden="true" />
                 </button>
               </div>
-            </form>
 
-            {activeIncident.duplicateAssessment && (
-              <div className="border-t border-slate-200 pt-5">
-                <DuplicateAssessmentPanel
-                  incident={activeIncident}
-                  allIncidents={incidents}
-                  onSelectIncident={onSelectIncident}
-                  onSubmitDuplicateReview={onSubmitDuplicateReview}
-                />
+              {/* Quick Evidence & AI Advisory Context */}
+              <div className="p-5 sm:p-6 grid grid-cols-1 md:grid-cols-2 gap-5">
+                <div className="space-y-2">
+                  <EvidenceImage
+                    src={activeIncident.evidenceImageUrl}
+                    alt={activeIncident.evidenceCaption || activeIncident.title}
+                    className="w-full h-52 object-cover"
+                  />
+                  <div className="flex items-center justify-between gap-2 text-xs text-slate-500">
+                    <span className="truncate">
+                      Reporter:{' '}
+                      <strong className="font-medium text-slate-700">
+                        {activeIncident.reportedBy}
+                      </strong>
+                    </span>
+                    <span className="font-mono tabular-nums shrink-0">
+                      {formatRelativeTime(activeIncident.reportedAt)}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="space-y-3.5 text-sm">
+                  <div>
+                    <h4 className="text-xs font-semibold text-slate-500 mb-1">
+                      Original Report Description
+                    </h4>
+                    <p className="text-slate-700 leading-relaxed">{activeIncident.description}</p>
+                  </div>
+
+                  {activeIncident.aiAnalysis ? (
+                    <div className="rounded-lg bg-[#0F2740] text-slate-100 p-3.5 space-y-2 text-xs">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1.5 font-semibold text-white">
+                          <Cpu className="w-3.5 h-3.5 text-[#5EEAD4]" aria-hidden="true" />
+                          <span>Gemini AI Advisory</span>
+                        </span>
+                        <span className="font-mono text-[11px] text-[#5EEAD4] capitalize">
+                          {activeIncident.aiAnalysis.confidenceLevel} confidence
+                        </span>
+                      </div>
+                      <p className="text-slate-200 leading-relaxed">
+                        {activeIncident.aiAnalysis.summary}
+                      </p>
+                      <div className="pt-1.5 border-t border-white/10 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-300">
+                        <span>
+                          Suggested:{' '}
+                          <strong className="text-white capitalize">
+                            {activeIncident.aiAnalysis.suggestedSeverity}
+                          </strong>
+                        </span>
+                        <span>Depth: {activeIncident.aiAnalysis.estimatedWaterDepth}</span>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="rounded-lg bg-[#F8FAFC] border border-slate-200/80 p-3 text-xs text-slate-600 flex items-center justify-between gap-2">
+                      <span>No Gemini AI analysis yet for this record.</span>
+                      <button
+                        type="button"
+                        onClick={() => onSelectIncident(activeIncident.id)}
+                        className="font-semibold text-[#0F9488] hover:text-[#0D7F75] whitespace-nowrap cursor-pointer"
+                      >
+                        Run in Details →
+                      </button>
+                    </div>
+                  )}
+                </div>
               </div>
-            )}
-          </div>
-        ) : (
-          <div className="py-12 text-center text-slate-500">
-            <p className="text-sm font-medium text-[#0F2740]">No incidents available</p>
-          </div>
-        )}
-      </section>
+
+              {/* Human Verification Decision Form */}
+              <form onSubmit={handleSubmit} className="p-5 sm:p-6 space-y-5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <ClipboardCheck className="w-4 h-4 text-[#0F9488]" aria-hidden="true" />
+                    <h4 className="text-base font-bold text-[#0F2740]">
+                      Human Verification Decision
+                    </h4>
+                  </div>
+                  <span className="text-xs text-slate-500">
+                    Appends directly to the verification audit trail
+                  </span>
+                </div>
+
+                {/* Status Action Selector Buttons */}
+                <div>
+                  <span className="block text-xs font-semibold text-slate-700 mb-2">
+                    Verification Status
+                  </span>
+                  <div
+                    className="grid grid-cols-2 sm:grid-cols-4 gap-2"
+                    role="group"
+                    aria-label="Select verification status"
+                  >
+                    {REVIEW_STATUS_CHOICES.map((choice) => {
+                      const active = reviewStatus === choice.value;
+                      return (
+                        <button
+                          key={choice.value}
+                          type="button"
+                          onClick={() => setReviewStatus(choice.value)}
+                          aria-pressed={active}
+                          className={`text-left p-2.5 rounded-lg border transition-colors cursor-pointer ${
+                            active
+                              ? 'border-[#0F9488] bg-[#F0FDFA]'
+                              : 'border-slate-200 bg-white hover:bg-slate-50'
+                          }`}
+                        >
+                          <span className="block text-xs font-semibold text-[#0F2740]">
+                            {choice.label}
+                          </span>
+                          <span className="block text-[11px] text-slate-500 mt-0.5 leading-snug">
+                            {choice.helper}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label
+                      htmlFor="review-severity"
+                      className="block text-xs font-semibold text-slate-700 mb-1.5"
+                    >
+                      Verified Severity
+                    </label>
+                    <select
+                      id="review-severity"
+                      value={severity}
+                      onChange={(e) => setSeverity(e.target.value as SeverityLevel)}
+                      className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-[#0F9488]"
+                    >
+                      <option value="critical">Critical</option>
+                      <option value="high">High</option>
+                      <option value="medium">Medium</option>
+                      <option value="low">Low</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="reviewer-name"
+                      className="block text-xs font-semibold text-slate-700 mb-1.5"
+                    >
+                      Reviewer Attribution <span className="text-red-600">*</span>
+                    </label>
+                    <input
+                      id="reviewer-name"
+                      type="text"
+                      value={reviewerName}
+                      onChange={(e) => setReviewerName(e.target.value)}
+                      required
+                      maxLength={100}
+                      className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-[#0F9488]"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="reviewer-notes"
+                    className="block text-xs font-semibold text-slate-700 mb-1.5"
+                  >
+                    Verification Notes &amp; Corroboration Evidence
+                  </label>
+                  <textarea
+                    id="reviewer-notes"
+                    rows={3}
+                    value={reviewerNotes}
+                    onChange={(e) => setReviewerNotes(e.target.value)}
+                    placeholder="Document gauge corroboration, visual confirmation, or rationale for verification status..."
+                    className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-[#0F9488]"
+                  />
+                </div>
+
+                {saveMessage && (
+                  <p
+                    role="status"
+                    className="text-xs font-medium text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg px-3.5 py-2.5"
+                  >
+                    {saveMessage}
+                  </p>
+                )}
+                {errorMessage && (
+                  <p
+                    role="alert"
+                    className="text-xs font-medium text-red-800 bg-red-50 border border-red-200 rounded-lg px-3.5 py-2.5"
+                  >
+                    {errorMessage}
+                  </p>
+                )}
+
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
+                  <p className="text-xs text-slate-500">
+                    Updates operational status without modifying the original citizen submission.
+                  </p>
+                  <button
+                    type="submit"
+                    disabled={saving}
+                    className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg bg-[#0F9488] hover:bg-[#0D7F75] disabled:opacity-60 text-white text-sm font-semibold transition-colors cursor-pointer shrink-0"
+                  >
+                    {saving && <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />}
+                    <span>{saving ? 'Saving Decision...' : 'Save Verification Decision'}</span>
+                  </button>
+                </div>
+              </form>
+
+              {/* Embedded Duplicate Assessment when present */}
+              {activeIncident.duplicateAssessment && (
+                <div className="p-5 sm:p-6 bg-[#F8FAFC]/60">
+                  <DuplicateAssessmentPanel
+                    incident={activeIncident}
+                    allIncidents={incidents}
+                    onSelectIncident={onSelectIncident}
+                    onSubmitDuplicateReview={onSubmitDuplicateReview}
+                  />
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="py-14 px-6 text-center text-slate-500">
+              <p className="text-sm font-semibold text-[#0F2740]">No incidents available</p>
+              <p className="text-xs text-slate-500 mt-1">
+                Submit a report to populate the human review workbench.
+              </p>
+            </div>
+          )}
+        </section>
+      </div>
     </div>
   );
 }

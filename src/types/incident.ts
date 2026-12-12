@@ -157,3 +157,24 @@ export interface HealthStatus {
     googleMaps: { ready: boolean; mode: string };
   };
 }
+
+export type CopilotMessageRole = 'user' | 'assistant';
+
+export interface CopilotHistoryMessage {
+  role: CopilotMessageRole;
+  content: string;
+}
+
+export interface CopilotChatRequest {
+  message: string;
+  history?: CopilotHistoryMessage[];
+}
+
+export interface CopilotChatResponse {
+  answer: string;
+  referencedIncidentIds: string[];
+  incidentCountAnalyzed: number;
+  modelUsed: string;
+  generatedAt: string;
+}
+
