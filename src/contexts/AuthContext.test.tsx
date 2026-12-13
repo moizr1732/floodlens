@@ -807,3 +807,120 @@ test('API transport handles 401 single-refresh recovery, stops without infinite 
     globalThis.fetch = originalFetch;
   }
 });
+
+test('explicit signIn/signUp/Google preserve 401 session error without double wrapping, sign out stale client session, and avoid duplicate concurrent /api/auth/me calls', async () => {
+  const emailUser: FirebaseUserLike = {
+    uid: 'uid-race-test',
+    email: 'public.user@example.org',
+    getIdToken: async (forceRefresh = false) =>
+      forceRefresh ? 'refreshed-jwt-token' : 'initial-jwt-token',
+  };
+
+  let tokenListener: ((user: FirebaseUserLike | null) => void) | null = null;
+  let verifyCalls = 0;
+  let signOutCalls = 0;
+
+  const racingAdapter: FirebaseAuthAdapter = {
+    isConfigured: () => true,
+    getConfigError: () => null,
+    getCurrentUser: () => emailUser,
+    onIdTokenChanged: (cb) => {
+      tokenListener = cb;
+      return () => {
+        if (tokenListener === cb) tokenListener = null;
+      };
+    },
+    signInWithEmail: async () => {
+      // Simulate real Firebase Auth firing onIdTokenChanged during sign-in
+      tokenListener?.(emailUser);
+      return emailUser;
+    },
+    signUpWithEmail: async () => {
+      tokenListener?.(emailUser);
+      return emailUser;
+    },
+    signInWithGoogle: async () => {
+      tokenListener?.(emailUser);
+      return emailUser;
+    },
+    signOut: async () => {
+      signOutCalls += 1;
+    },
+  };
+
+  // 1. Successful signUpWithEmail triggers only ONE /api/auth/me call even when onIdTokenChanged fires
+  const okManager = new AuthSessionManager({
+    adapter: racingAdapter,
+    verifyCurrentUser: async () => {
+      verifyCalls += 1;
+      return {
+        uid: 'uid-race-test',
+        email: 'public.user@example.org',
+        emailVerified: false,
+        displayName: 'Public User',
+        role: 'citizen',
+        isAnonymous: false,
+      };
+    },
+  });
+  const stopOk = okManager.start();
+  const created = await okManager.signUpWithEmail('public.user@example.org', 'SecurePass123!', 'Public User');
+  await flushMicrotasks();
+  assert.equal(created.role, 'citizen');
+  assert.equal(verifyCalls, 1, 'Explicit sign-up must not trigger duplicate concurrent /api/auth/me requests');
+  stopOk();
+
+  // 2. Backend 401 during signInWithEmail / signUpWithEmail / signInWithGoogle preserves the 401 message (not generic fallback) and signs out stale session
+  const failingManager = new AuthSessionManager({
+    adapter: racingAdapter,
+    verifyCurrentUser: async () => {
+      throw new IncidentApiError('Invalid or expired authentication token.', 401, 'AUTH_EXPIRED');
+    },
+  });
+  const stopFail = failingManager.start();
+
+  await assert.rejects(
+    () => failingManager.signInWithEmail('public.user@example.org', 'SecurePass123!'),
+    /session could not be verified or has expired/i
+  );
+  await assert.rejects(
+    () => failingManager.signUpWithEmail('public.user@example.org', 'SecurePass123!'),
+    /session could not be verified or has expired/i
+  );
+  await assert.rejects(
+    () => failingManager.signInWithGoogle(),
+    /session could not be verified or has expired/i
+  );
+
+  assert.equal(signOutCalls, 3, 'Each failed 401 explicit sign-in must clear the stale client Firebase session');
+  assert.equal(failingManager.getState().isAuthenticated, false);
+  assert.equal(failingManager.getState().role, null);
+  stopFail();
+
+  // 3. Google Auth and provider error mappings remain actionable and sanitized
+  assert.match(
+    mapFirebaseAuthError({ code: 'auth/unauthorized-domain' }),
+    /not authorized for sign-in/i
+  );
+  assert.match(
+    mapFirebaseAuthError({ code: 'auth/popup-blocked' }),
+    /popup was blocked/i
+  );
+  assert.match(
+    mapFirebaseAuthError({ code: 'auth/cancelled-popup-request' }),
+    /popup was closed/i
+  );
+  assert.match(
+    mapFirebaseAuthError({ code: 'auth/operation-not-allowed' }),
+    /not enabled/i
+  );
+  assert.match(
+    mapFirebaseAuthError({ code: 'auth/configuration-not-found' }),
+    /not configured/i
+  );
+  assert.match(
+    mapFirebaseAuthError({ code: 'auth/account-exists-with-different-credential' }),
+    /different sign-in method/i
+  );
+});
+

@@ -58,6 +58,7 @@ export default function App() {
   const { user, role, authLoading, isAuthenticated, signOut } = useAuth();
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authModalMode, setAuthModalMode] = useState<AuthModalMode>('signin');
+  const [copilotOpen, setCopilotOpen] = useState(false);
   const [route, setRoute] = useState<NavRoute>('overview');
 
   const openAuthModal = useCallback((mode: AuthModalMode = 'signin') => {
@@ -124,6 +125,10 @@ export default function App() {
   useEffect(() => {
     void loadInitialData();
   }, [loadInitialData]);
+
+  useEffect(() => {
+    window.scrollTo({ top: 0, behavior: 'auto' });
+  }, [route, selectedIncidentId]);
 
   const handleSelectIncident = (id: string) => {
     setSelectedIncidentId(id);
@@ -304,6 +309,10 @@ export default function App() {
                 onSelectIncident={handleSelectIncident}
                 onNavigate={setRoute}
                 onFilterQueue={handleFilterQueue}
+                isAuthenticated={isAuthenticated}
+                userRole={role}
+                onOpenAuthModal={openAuthModal}
+                onOpenCopilot={() => setCopilotOpen(true)}
               />
             )}
 
@@ -330,7 +339,7 @@ export default function App() {
                 onSubmitReport={handleSubmitReport}
                 onCancel={() => setRoute('queue')}
                 isAuthenticated={isAuthenticated}
-                onRequireAuth={() => setAuthModalOpen(true)}
+                onRequireAuth={() => openAuthModal('signin')}
               />
             )}
 
@@ -346,7 +355,7 @@ export default function App() {
                 onSubmitDuplicateReview={handleSubmitDuplicateReview}
                 isAuthenticated={isAuthenticated}
                 userRole={role}
-                onRequireAuth={() => setAuthModalOpen(true)}
+                onRequireAuth={() => openAuthModal('signin')}
               />
             )}
 
@@ -359,7 +368,7 @@ export default function App() {
                 onSubmitDuplicateReview={handleSubmitDuplicateReview}
                 isAuthenticated={isAuthenticated}
                 userRole={role}
-                onRequireAuth={() => setAuthModalOpen(true)}
+                onRequireAuth={() => openAuthModal('signin')}
               />
             )}
 
@@ -378,7 +387,9 @@ export default function App() {
         geminiConfigured={Boolean(health?.geminiConfigured)}
         onSelectIncident={handleSelectIncident}
         isAuthenticated={isAuthenticated}
-        onRequireAuth={() => setAuthModalOpen(true)}
+        onRequireAuth={() => openAuthModal('signin')}
+        isOpen={copilotOpen}
+        onOpenChange={setCopilotOpen}
       />
 
       <AuthModal

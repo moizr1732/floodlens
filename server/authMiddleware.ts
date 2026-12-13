@@ -126,20 +126,72 @@ export async function verifyFirebaseIdToken(
   return decoded as unknown as VerifiedTokenPayload;
 }
 
-function isTokenProjectValid(decoded: VerifiedTokenPayload, expectedProjectId: string): boolean {
+export type TokenVerificationErrorCategory =
+  | 'token_expired'
+  | 'token_revoked'
+  | 'user_disabled'
+  | 'user_not_found'
+  | 'invalid_token_format_or_signature'
+  | 'service_account_missing_auth_iam_permission'
+  | 'invalid_admin_credential'
+  | 'firebase_project_not_found'
+  | 'firebase_auth_upstream_error'
+  | 'firebase_admin_config_error'
+  | 'verification_error';
+
+/**
+ * Maps an arbitrary Firebase Admin / config error to a fixed allowlisted diagnostic category.
+ * Never returns raw error messages, tokens, credentials, hostnames, or stack traces.
+ */
+export function classifyTokenVerificationError(error: unknown): TokenVerificationErrorCategory {
+  const code =
+    error && typeof error === 'object' && 'code' in error && typeof error.code === 'string'
+      ? error.code.trim().toLowerCase()
+      : '';
+
+  switch (code) {
+    case 'auth/id-token-expired':
+      return 'token_expired';
+    case 'auth/id-token-revoked':
+      return 'token_revoked';
+    case 'auth/user-disabled':
+      return 'user_disabled';
+    case 'auth/user-not-found':
+      return 'user_not_found';
+    case 'auth/argument-error':
+      return 'invalid_token_format_or_signature';
+    case 'auth/insufficient-permission':
+      return 'service_account_missing_auth_iam_permission';
+    case 'auth/invalid-credential':
+      return 'invalid_admin_credential';
+    case 'auth/project-not-found':
+      return 'firebase_project_not_found';
+    case 'auth/internal-error':
+      return 'firebase_auth_upstream_error';
+    case 'firebase_admin_config_error':
+      return 'firebase_admin_config_error';
+    default:
+      return 'verification_error';
+  }
+}
+
+function getTokenProjectValidationIssue(
+  decoded: VerifiedTokenPayload,
+  expectedProjectId: string
+): 'missing_project_or_uid' | 'audience_mismatch' | 'issuer_mismatch' | null {
   if (!expectedProjectId || typeof decoded.uid !== 'string' || decoded.uid.trim().length === 0) {
-    return false;
+    return 'missing_project_or_uid';
   }
   if (decoded.aud !== expectedProjectId) {
-    return false;
+    return 'audience_mismatch';
   }
   if (
     decoded.iss !== undefined &&
     decoded.iss !== `https://securetoken.google.com/${expectedProjectId}`
   ) {
-    return false;
+    return 'issuer_mismatch';
   }
-  return true;
+  return null;
 }
 
 function toAuthenticatedUser(
@@ -196,11 +248,20 @@ export function createAuthMiddlewares(options: AuthMiddlewareOptions = {}): {
       return null;
     }
 
+    const safeEndpoint = typeof req.path === 'string' && req.path.startsWith('/') ? req.path : '/api';
+
     try {
       const decoded = await verifyIdTokenFn(token, true);
       const expectedProjectId = resolveExpectedProjectId();
-      if (!decoded || typeof decoded !== 'object' || !isTokenProjectValid(decoded, expectedProjectId)) {
-        console.warn('[FloodLens][Auth] Rejected token with invalid identity or project audience (HTTP 401)');
+      const validationIssue =
+        !decoded || typeof decoded !== 'object'
+          ? 'missing_project_or_uid'
+          : getTokenProjectValidationIssue(decoded, expectedProjectId);
+
+      if (validationIssue) {
+        console.warn(
+          `[FloodLens][Auth] Rejected token with invalid identity or project audience (HTTP 401, endpoint=${safeEndpoint}, category=${validationIssue})`
+        );
         res.status(401).json({ error: AUTH_INVALID_TOKEN_ERROR });
         return null;
       }
@@ -208,9 +269,12 @@ export function createAuthMiddlewares(options: AuthMiddlewareOptions = {}): {
       const authUser = toAuthenticatedUser(decoded, resolveAllowlist());
       res.locals.authUser = authUser;
       return authUser;
-    } catch {
-      // Fail closed: never leak raw Firebase SDK errors, tokens, headers, or stack traces.
-      console.warn('[FloodLens][Auth] Token verification failed (HTTP 401)');
+    } catch (err) {
+      // Fail closed: log only allowlisted diagnostic category + endpoint, never raw SDK errors, tokens, headers, or stack traces.
+      const category = classifyTokenVerificationError(err);
+      console.warn(
+        `[FloodLens][Auth] Token verification failed (HTTP 401, endpoint=${safeEndpoint}, category=${category})`
+      );
       res.status(401).json({ error: AUTH_INVALID_TOKEN_ERROR });
       return null;
     }

@@ -406,8 +406,11 @@ export function LiveIncidentsPage({
               <span className="font-semibold text-white truncate">
                 DEMO Basin Coordinate Grid
               </span>
-              <span className="text-slate-400 hidden sm:inline" aria-hidden="true">
+              <span className="text-slate-400" aria-hidden="true">
                 ·
+              </span>
+              <span className="text-slate-300/85 sm:hidden whitespace-nowrap">
+                Tap pin to inspect below
               </span>
               <span className="text-slate-300/85 hidden sm:inline items-center gap-1 whitespace-nowrap">
                 Drag to pan · Click marker for details
@@ -459,7 +462,7 @@ export function LiveIncidentsPage({
             onPointerMove={handlePointerMove}
             onPointerUp={handlePointerUpOrCancel}
             onPointerCancel={handlePointerUpOrCancel}
-            className={`relative flex-1 min-h-[360px] sm:min-h-[450px] lg:min-h-[500px] bg-[#0B1D30] overflow-hidden select-none touch-none ${
+            className={`relative flex-1 min-h-[300px] sm:min-h-[450px] lg:min-h-[500px] bg-[#0B1D30] overflow-hidden select-none touch-none ${
               isDragging ? 'cursor-grabbing' : 'cursor-grab'
             }`}
           >
@@ -872,11 +875,11 @@ export function LiveIncidentsPage({
               </div>
             )}
 
-            {/* Live Hover / Focus Preview HUD */}
+            {/* Live Hover / Focus Preview HUD (desktop & tablet; mobile uses full inspector below) */}
             {previewIncident && !previewIsOutOfBasin && (
               <div
                 data-map-overlay="true"
-                className="absolute bottom-3 left-3 right-3 sm:right-auto sm:max-w-md bg-[#0F2740]/95 border border-white/15 rounded-lg px-3.5 py-2.5 backdrop-blur-xs z-20 pointer-events-auto"
+                className="hidden sm:block absolute bottom-3 left-3 right-3 sm:right-auto sm:max-w-md bg-[#0F2740]/95 border border-white/15 rounded-lg px-3.5 py-2.5 backdrop-blur-xs z-20 pointer-events-auto"
               >
                 <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-300">
                   <span className="font-mono font-semibold text-white">

@@ -69,6 +69,8 @@ interface CopilotDrawerProps {
   geminiConfigured: boolean;
   onSelectIncident: (id: string) => void;
   defaultOpen?: boolean;
+  isOpen?: boolean;
+  onOpenChange?: (open: boolean) => void;
   isAuthenticated?: boolean;
   onRequireAuth?: () => void;
 }
@@ -123,10 +125,22 @@ export function CopilotDrawer({
   geminiConfigured,
   onSelectIncident,
   defaultOpen = false,
+  isOpen,
+  onOpenChange,
   isAuthenticated = false,
   onRequireAuth,
 }: CopilotDrawerProps) {
-  const [open, setOpen] = useState(defaultOpen);
+  const [uncontrolledOpen, setUncontrolledOpen] = useState(defaultOpen);
+  const open = isOpen !== undefined ? isOpen : uncontrolledOpen;
+  const setOpen = useCallback(
+    (next: boolean) => {
+      if (isOpen === undefined) {
+        setUncontrolledOpen(next);
+      }
+      onOpenChange?.(next);
+    },
+    [isOpen, onOpenChange]
+  );
   const [messages, setMessages] = useState<ChatMessageItem[]>([]);
   const [inputValue, setInputValue] = useState('');
   const [loading, setLoading] = useState(false);
@@ -155,7 +169,7 @@ export function CopilotDrawer({
     requestAnimationFrame(() => {
       launcherRef.current?.focus();
     });
-  }, []);
+  }, [setOpen]);
 
   // Escape-key dismissal when open
   useEffect(() => {
@@ -317,7 +331,7 @@ export function CopilotDrawer({
           aria-label="Open FloodLens Intelligence Copilot"
           aria-haspopup="dialog"
           aria-expanded={open}
-          className="fixed bottom-5 right-5 z-40 inline-flex items-center gap-2.5 pl-3.5 pr-4 py-3 rounded-xl bg-[#0F2740] hover:bg-[#173A59] text-white border border-white/15 shadow-lg shadow-[#0F2740]/25 transition-colors duration-150 cursor-pointer"
+          className="fixed bottom-4 right-4 sm:bottom-5 sm:right-5 z-40 inline-flex items-center gap-2.5 pl-3 pr-3.5 sm:pl-3.5 sm:pr-4 py-2.5 sm:py-3 min-h-[44px] rounded-xl bg-[#0F2740] hover:bg-[#173A59] text-white border border-white/15 shadow-lg shadow-[#0F2740]/25 transition-colors duration-150 cursor-pointer"
         >
           <span className="flex items-center justify-center w-8 h-8 rounded-lg bg-[#0F9488] text-white shrink-0">
             <Sparkles className="w-4 h-4" aria-hidden="true" />
@@ -359,7 +373,7 @@ export function CopilotDrawer({
               animate={{ x: 0 }}
               exit={{ x: '100%' }}
               transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
-              className="relative z-10 w-full sm:w-[456px] max-w-full h-full bg-[#F5F7FA] border-l border-[#173A59]/20 shadow-2xl flex flex-col"
+              className="relative z-10 w-full sm:w-[456px] max-w-full h-[100dvh] bg-[#F5F7FA] border-l border-[#173A59]/20 shadow-2xl flex flex-col"
             >
               {/* Navy Brand Header */}
               <div className="bg-[#0F2740] text-white px-4 sm:px-5 py-3.5 border-b border-white/10 shrink-0">

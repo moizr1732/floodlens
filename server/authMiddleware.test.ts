@@ -6,6 +6,7 @@ import { FirestoreUnavailableError } from './incidentRepository.ts';
 import {
   AUTH_INVALID_TOKEN_ERROR,
   AUTH_REQUIRED_ERROR,
+  classifyTokenVerificationError,
   extractBearerToken,
   parseReviewerAllowlist,
   resolveUserRole,
@@ -792,4 +793,110 @@ test('integration: production mode fails closed with sanitized 503 on Firestore 
     process.env.NODE_ENV = prevEnv;
   }
 });
+
+test('unit: classifyTokenVerificationError maps Firebase Admin codes to safe allowlisted categories', () => {
+  assert.equal(classifyTokenVerificationError({ code: 'auth/id-token-expired' }), 'token_expired');
+  assert.equal(classifyTokenVerificationError({ code: 'auth/id-token-revoked' }), 'token_revoked');
+  assert.equal(classifyTokenVerificationError({ code: 'auth/user-disabled' }), 'user_disabled');
+  assert.equal(classifyTokenVerificationError({ code: 'auth/user-not-found' }), 'user_not_found');
+  assert.equal(
+    classifyTokenVerificationError({ code: 'auth/argument-error' }),
+    'invalid_token_format_or_signature'
+  );
+  assert.equal(
+    classifyTokenVerificationError({ code: 'auth/insufficient-permission' }),
+    'service_account_missing_auth_iam_permission'
+  );
+  assert.equal(
+    classifyTokenVerificationError({ code: 'auth/invalid-credential' }),
+    'invalid_admin_credential'
+  );
+  assert.equal(
+    classifyTokenVerificationError({ code: 'auth/project-not-found' }),
+    'firebase_project_not_found'
+  );
+  assert.equal(
+    classifyTokenVerificationError({ code: 'auth/internal-error' }),
+    'firebase_auth_upstream_error'
+  );
+  assert.equal(
+    classifyTokenVerificationError({ code: 'FIREBASE_ADMIN_CONFIG_ERROR' }),
+    'firebase_admin_config_error'
+  );
+  assert.equal(classifyTokenVerificationError(new Error('raw secret error')), 'verification_error');
+  assert.equal(classifyTokenVerificationError(null), 'verification_error');
+});
+
+test('integration: auth middleware logs safe diagnostic category and endpoint on 401 without exposing secrets or raw errors', async () => {
+  const loggedWarnings: string[] = [];
+  const originalWarn = console.warn;
+  console.warn = (...args: unknown[]) => {
+    loggedWarnings.push(args.map((a) => String(a)).join(' '));
+  };
+
+  try {
+    await withAuthTestServer(
+      {
+        verifyIdToken: async (idToken: string, checkRevoked?: boolean) => {
+          assert.equal(checkRevoked, true);
+          if (idToken === 'iam-denied-token-secret-999') {
+            const err = Object.assign(
+              new Error(
+                'Credential implementation provided to initializeApp() via the "credential" property has insufficient permission. private_key=BEGIN_PRIVATE_KEY_LEAK'
+              ),
+              { code: 'auth/insufficient-permission' }
+            );
+            throw err;
+          }
+          if (idToken === 'wrong-aud-token-secret-888') {
+            return {
+              uid: 'uid-other',
+              aud: 'other-firebase-project',
+              iss: 'https://securetoken.google.com/other-firebase-project',
+            };
+          }
+          throw Object.assign(new Error('Token expired raw detail'), {
+            code: 'auth/id-token-expired',
+          });
+        },
+      },
+      async (baseUrl) => {
+        const iamRes = await fetch(`${baseUrl}/api/auth/me`, {
+          headers: { Authorization: 'Bearer iam-denied-token-secret-999' },
+        });
+        assert.equal(iamRes.status, 401);
+        const iamBody = (await iamRes.json()) as { error: string };
+        assert.equal(iamBody.error, AUTH_INVALID_TOKEN_ERROR);
+
+        const audRes = await fetch(`${baseUrl}/api/auth/me`, {
+          headers: { Authorization: 'Bearer wrong-aud-token-secret-888' },
+        });
+        assert.equal(audRes.status, 401);
+
+        const expRes = await fetch(`${baseUrl}/api/auth/me`, {
+          headers: { Authorization: 'Bearer expired-secret-777' },
+        });
+        assert.equal(expRes.status, 401);
+      }
+    );
+
+    assert.equal(loggedWarnings.length, 3);
+    assert.match(
+      loggedWarnings[0],
+      /endpoint=\/api\/auth\/me, category=service_account_missing_auth_iam_permission/
+    );
+    assert.match(loggedWarnings[1], /endpoint=\/api\/auth\/me, category=audience_mismatch/);
+    assert.match(loggedWarnings[2], /endpoint=\/api\/auth\/me, category=token_expired/);
+
+    for (const line of loggedWarnings) {
+      assert.doesNotMatch(
+        line,
+        /iam-denied-token-secret-999|wrong-aud-token-secret-888|expired-secret-777|BEGIN_PRIVATE_KEY_LEAK|other-firebase-project/
+      );
+    }
+  } finally {
+    console.warn = originalWarn;
+  }
+});
+
 

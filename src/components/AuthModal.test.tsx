@@ -287,7 +287,7 @@ test('SubmitReportPage and CopilotDrawer require sign-in when unauthenticated an
     })
   );
   assert.match(guestSubmitHtml, /Sign in required to submit reports/);
-  assert.match(guestSubmitHtml, /Sign In Required to Submit/);
+  assert.match(guestSubmitHtml, /Sign In to Submit Report/);
 
   const citizenSubmitHtml = renderToStaticMarkup(
     React.createElement(SubmitReportPage, {

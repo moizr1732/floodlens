@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   ArrowUpRight,
   CheckCircle2,
@@ -78,6 +78,20 @@ export function ReviewCenterPage({
   const [originFilter, setOriginFilter] = useState<OriginFilter>('all');
   const [severityFilter, setSeverityFilter] = useState<SeverityLevel | 'all'>('all');
   const [selectedId, setSelectedId] = useState<string | null>(initialSelectedId);
+  const workbenchRef = useRef<HTMLElement | null>(null);
+
+  const handleSelectQueueItem = (id: string) => {
+    setSelectedId(id);
+    if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+      const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+      requestAnimationFrame(() => {
+        workbenchRef.current?.scrollIntoView({
+          behavior: reducedMotion ? 'auto' : 'smooth',
+          block: 'start',
+        });
+      });
+    }
+  };
 
   const counts = useMemo(() => {
     const pending = incidents.filter(
@@ -370,14 +384,14 @@ export function ReviewCenterPage({
           </div>
 
           {queueList.length > 0 ? (
-            <ul className="divide-y divide-slate-100 max-h-[680px] overflow-y-auto fl-scroll">
+            <ul className="divide-y divide-slate-100 max-h-[320px] lg:max-h-[680px] overflow-y-auto fl-scroll">
               {queueList.map((inc) => {
                 const isSelected = activeIncident?.id === inc.id;
                 return (
                   <li key={inc.id}>
                     <button
                       type="button"
-                      onClick={() => setSelectedId(inc.id)}
+                      onClick={() => handleSelectQueueItem(inc.id)}
                       aria-current={isSelected ? 'true' : undefined}
                       className={`w-full text-left p-4 transition-colors cursor-pointer space-y-1.5 ${
                         isSelected
@@ -442,8 +456,9 @@ export function ReviewCenterPage({
 
         {/* Right: Active Incident Review Workbench */}
         <section
+          ref={workbenchRef}
           aria-label="Human verification decision workbench"
-          className="lg:col-span-7 xl:col-span-8 bg-white border border-slate-200/90 rounded-xl overflow-hidden"
+          className="lg:col-span-7 xl:col-span-8 bg-white border border-slate-200/90 rounded-xl overflow-hidden scroll-mt-20"
         >
           {activeIncident ? (
             <div className="divide-y divide-slate-200/80">
@@ -481,7 +496,7 @@ export function ReviewCenterPage({
                 <button
                   type="button"
                   onClick={() => onSelectIncident(activeIncident.id)}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs sm:text-sm font-semibold text-[#0F9488] whitespace-nowrap shrink-0 cursor-pointer self-start"
+                  className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs sm:text-sm font-semibold text-[#0F9488] whitespace-nowrap shrink-0 cursor-pointer self-start"
                 >
                   <span>Full Evidence &amp; Details</span>
                   <ArrowUpRight className="w-4 h-4" aria-hidden="true" />
@@ -728,20 +743,31 @@ export function ReviewCenterPage({
                   <p className="text-xs text-slate-500">
                     Updates operational status without modifying the original citizen submission.
                   </p>
-                  <button
-                    type="submit"
-                    disabled={saving || !canReview}
-                    className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg bg-[#0F9488] hover:bg-[#0D7F75] disabled:opacity-60 text-white text-sm font-semibold transition-colors cursor-pointer disabled:cursor-not-allowed shrink-0"
-                  >
-                    {saving && <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />}
-                    <span>
-                      {!canReview
-                        ? 'Reviewer Access Required'
-                        : saving
-                          ? 'Saving Decision...'
-                          : 'Save Verification Decision'}
-                    </span>
-                  </button>
+                  {!isAuthenticated && onRequireAuth ? (
+                    <button
+                      type="button"
+                      onClick={onRequireAuth}
+                      className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg bg-[#0F2740] hover:bg-[#173A59] text-white text-sm font-semibold transition-colors cursor-pointer shrink-0"
+                    >
+                      <LogIn className="w-4 h-4" aria-hidden="true" />
+                      <span>Sign In as Reviewer</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="submit"
+                      disabled={saving || !canReview}
+                      className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg bg-[#0F9488] hover:bg-[#0D7F75] disabled:opacity-60 text-white text-sm font-semibold transition-colors cursor-pointer disabled:cursor-not-allowed shrink-0"
+                    >
+                      {saving && <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />}
+                      <span>
+                        {!canReview
+                          ? 'Reviewer Access Required'
+                          : saving
+                            ? 'Saving Decision...'
+                            : 'Save Verification Decision'}
+                      </span>
+                    </button>
+                  )}
                 </div>
               </form>
 

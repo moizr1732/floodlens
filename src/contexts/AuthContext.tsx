@@ -129,6 +129,12 @@ export function mapFirebaseAuthError(error: unknown): string {
       return 'This account has been disabled. Please contact an administrator.';
     case 'auth/operation-not-allowed':
       return 'This sign-in method is not enabled for this project.';
+    case 'auth/unauthorized-domain':
+      return 'This domain is not authorized for sign-in yet. Add the deployment domain in Firebase Authentication Authorized domains.';
+    case 'auth/account-exists-with-different-credential':
+      return 'An account already exists with this email using a different sign-in method.';
+    case 'auth/configuration-not-found':
+      return 'This sign-in provider is not configured for this Firebase project.';
     default:
       return 'Authentication failed. Please try again.';
   }
@@ -198,6 +204,7 @@ export class AuthSessionManager {
   private state: AuthSessionState;
   private currentFirebaseUser: FirebaseUserLike | null = null;
   private syncSequence = 0;
+  private explicitSignInInFlight = false;
   private unsubscribeTokenListener: (() => void) | null = null;
 
   constructor(options: AuthSessionManagerOptions = {}) {
@@ -293,6 +300,13 @@ export class AuthSessionManager {
   }
 
   private async handleFirebaseUserChanged(firebaseUser: FirebaseUserLike | null): Promise<void> {
+    // Avoid racing with an active signInWithEmail / signUpWithEmail / signInWithGoogle call
+    // that is already verifying the exact same Firebase user with /api/auth/me.
+    if (this.explicitSignInInFlight && firebaseUser) {
+      this.currentFirebaseUser = firebaseUser;
+      return;
+    }
+
     const seq = ++this.syncSequence;
     this.currentFirebaseUser = firebaseUser;
 
@@ -350,8 +364,12 @@ export class AuthSessionManager {
       if (seq === this.syncSequence) {
         this.currentFirebaseUser = null;
         this.clearAuthenticatedState(mapFirebaseAuthError(error));
+        if (error instanceof IncidentApiError && error.status === 401) {
+          await this.adapter.signOut().catch(() => {});
+        }
       }
-      throw new Error(mapFirebaseAuthError(error));
+      // Rethrow original error so callers map it once without losing IncidentApiError/Firebase codes.
+      throw error;
     }
   }
 
@@ -363,6 +381,7 @@ export class AuthSessionManager {
       throw new Error('Email and password are required.');
     }
 
+    this.explicitSignInInFlight = true;
     try {
       const firebaseUser = await this.adapter.signInWithEmail(email, password);
       return await this.syncExplicitSignIn(firebaseUser);
@@ -370,6 +389,8 @@ export class AuthSessionManager {
       const message = mapFirebaseAuthError(error);
       this.setState({ ...this.state, authError: message });
       throw new Error(message);
+    } finally {
+      this.explicitSignInInFlight = false;
     }
   }
 
@@ -385,6 +406,7 @@ export class AuthSessionManager {
       throw new Error('Email and password are required.');
     }
 
+    this.explicitSignInInFlight = true;
     try {
       const firebaseUser = await this.adapter.signUpWithEmail(email, password, displayName);
       return await this.syncExplicitSignIn(firebaseUser);
@@ -392,6 +414,8 @@ export class AuthSessionManager {
       const message = mapFirebaseAuthError(error);
       this.setState({ ...this.state, authError: message });
       throw new Error(message);
+    } finally {
+      this.explicitSignInInFlight = false;
     }
   }
 
@@ -400,6 +424,7 @@ export class AuthSessionManager {
       throw new Error(this.adapter.getConfigError() ?? 'Firebase Authentication is not configured.');
     }
 
+    this.explicitSignInInFlight = true;
     try {
       const firebaseUser = await this.adapter.signInWithGoogle();
       return await this.syncExplicitSignIn(firebaseUser);
@@ -407,6 +432,8 @@ export class AuthSessionManager {
       const message = mapFirebaseAuthError(error);
       this.setState({ ...this.state, authError: message });
       throw new Error(message);
+    } finally {
+      this.explicitSignInInFlight = false;
     }
   }
 

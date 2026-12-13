@@ -266,9 +266,9 @@ export function AuthModalView({
       />
 
       {/* Modal Panel */}
-      <div className="relative z-10 w-full max-w-md bg-white border border-slate-200/90 rounded-xl shadow-2xl overflow-hidden">
+      <div className="relative z-10 w-full max-w-md max-h-[calc(100dvh-2rem)] bg-white border border-slate-200/90 rounded-xl shadow-2xl overflow-hidden flex flex-col">
         {/* Navy Brand Header */}
-        <div className="bg-[#0F2740] text-white px-5 py-4 flex items-center justify-between gap-3 border-b border-white/10">
+        <div className="bg-[#0F2740] text-white px-5 py-4 flex items-center justify-between gap-3 border-b border-white/10 shrink-0">
           <div className="flex items-center gap-3 min-w-0">
             <span className="flex items-center justify-center w-9 h-9 rounded-lg bg-[#0F9488] text-white shrink-0">
               <Waves className="w-5 h-5" aria-hidden="true" />
@@ -304,7 +304,7 @@ export function AuthModalView({
           </button>
         </div>
 
-        <div className="p-5 space-y-4">
+        <div className="p-5 space-y-4 overflow-y-auto fl-scroll">
           {authLoading ? (
             <div
               role="status"

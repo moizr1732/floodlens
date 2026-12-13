@@ -242,7 +242,7 @@ export function SubmitReportPage({
         {/* Guided Section Readiness Indicator */}
         <ol
           aria-label="Submission section readiness"
-          className="flex sm:flex-col gap-2 text-[11px] font-medium text-slate-300 shrink-0"
+          className="flex flex-wrap sm:flex-col gap-x-3 gap-y-1.5 sm:gap-2 text-[11px] font-medium text-slate-300 shrink-0"
         >
           <li className="flex items-center gap-1.5 whitespace-nowrap">
             <CheckCircle2
@@ -770,31 +770,40 @@ export function SubmitReportPage({
               and screened automatically for nearby duplicates.
             </p>
 
-            <div className="flex items-center justify-end gap-3 shrink-0">
+            <div className="flex flex-col-reverse sm:flex-row sm:items-center justify-end gap-2.5 sm:gap-3 shrink-0 w-full sm:w-auto">
               <button
                 type="button"
                 onClick={onCancel}
                 disabled={submitting}
-                className="px-4 py-2.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-50 text-sm font-semibold text-slate-700 transition-colors cursor-pointer"
+                className="w-full sm:w-auto px-4 py-2.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-50 text-sm font-semibold text-slate-700 transition-colors cursor-pointer"
               >
                 Cancel
               </button>
-              <button
-                type="submit"
-                disabled={!isAuthenticated || submitting || optimizingImage}
-                className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg bg-[#0F9488] hover:bg-[#0D7F75] disabled:opacity-60 text-white text-sm font-semibold transition-colors cursor-pointer disabled:cursor-not-allowed whitespace-nowrap"
-              >
-                {submitting && <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />}
-                <span>
-                  {!isAuthenticated
-                    ? 'Sign In Required to Submit'
-                    : submitting
+              {!isAuthenticated ? (
+                <button
+                  type="button"
+                  onClick={() => onRequireAuth?.()}
+                  className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg bg-[#0F2740] hover:bg-[#173A59] text-white text-sm font-semibold transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <LogIn className="w-4 h-4" aria-hidden="true" />
+                  <span>Sign In to Submit Report</span>
+                </button>
+              ) : (
+                <button
+                  type="submit"
+                  disabled={submitting || optimizingImage}
+                  className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg bg-[#0F9488] hover:bg-[#0D7F75] disabled:opacity-60 text-white text-sm font-semibold transition-colors cursor-pointer disabled:cursor-not-allowed whitespace-nowrap"
+                >
+                  {submitting && <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />}
+                  <span>
+                    {submitting
                       ? 'Submitting Report...'
                       : optimizingImage
                         ? 'Optimizing Photo...'
                         : 'Submit Incident Report'}
-                </span>
-              </button>
+                  </span>
+                </button>
+              )}
             </div>
           </div>
         </div>

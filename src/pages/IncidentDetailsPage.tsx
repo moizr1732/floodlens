@@ -214,7 +214,7 @@ export function IncidentDetailsPage({
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+        <div className="flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center gap-2.5 shrink-0 w-full lg:w-auto">
           <button
             type="button"
             onClick={handleAnalyze}
@@ -226,7 +226,7 @@ export function IncidentDetailsPage({
                   ? 'Reviewer or admin permissions are required to run Gemini analysis'
                   : 'Sign in with a reviewer account to run Gemini analysis'
             }
-            className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-[#0F9488] hover:bg-[#0D7F75] disabled:opacity-55 text-white text-sm font-semibold transition-colors whitespace-nowrap cursor-pointer disabled:cursor-not-allowed"
+            className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-[#0F9488] hover:bg-[#0D7F75] disabled:opacity-55 text-white text-sm font-semibold transition-colors whitespace-nowrap cursor-pointer disabled:cursor-not-allowed"
           >
             {analyzing ? (
               <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
@@ -245,7 +245,7 @@ export function IncidentDetailsPage({
           <button
             type="button"
             onClick={() => onOpenReview(incident.id)}
-            className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-[#0F2740] text-sm font-semibold transition-colors whitespace-nowrap cursor-pointer"
+            className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-[#0F2740] text-sm font-semibold transition-colors whitespace-nowrap cursor-pointer"
           >
             <ClipboardCheck className="w-4 h-4 text-[#0F2740]" aria-hidden="true" />
             <span>Human Review</span>
@@ -745,7 +745,7 @@ export function IncidentDetailsPage({
                   ref={closeButtonRef}
                   type="button"
                   onClick={closeLightbox}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#173A59] hover:bg-[#1E4A70] text-white text-xs font-semibold transition-colors cursor-pointer shrink-0"
+                  className="inline-flex items-center gap-1.5 min-h-[40px] px-3 py-2 rounded-lg bg-[#173A59] hover:bg-[#1E4A70] text-white text-xs font-semibold transition-colors cursor-pointer shrink-0"
                   aria-label="Close evidence lightbox"
                 >
                   <X className="w-4 h-4" aria-hidden="true" />

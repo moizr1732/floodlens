@@ -190,7 +190,9 @@ export function getReviewStatusColor(status: ReviewStatus): string {
 }
 
 export function formatRelativeTime(iso: string): string {
-  const diffMs = Date.now() - new Date(iso).getTime();
+  const ts = new Date(iso).getTime();
+  if (!Number.isFinite(ts)) return 'Unknown';
+  const diffMs = Date.now() - ts;
   const mins = Math.max(0, Math.floor(diffMs / 60_000));
   if (mins < 1) return 'Just now';
   if (mins < 60) return `${mins}m ago`;

@@ -3,14 +3,22 @@ import {
   AlertTriangle,
   ArrowRight,
   ArrowUpRight,
+  Bot,
   CheckCircle2,
   Clock,
+  Compass,
   Crosshair,
   GitCompareArrows,
+  HelpCircle,
   Layers,
+  LogIn,
   MapPin,
+  PlusCircle,
   Radio,
+  UserPlus,
+  X,
 } from 'lucide-react';
+import type { AuthModalMode } from '../components/AuthModal.tsx';
 import {
   formatRelativeTime,
   getReviewStatusColor,
@@ -25,6 +33,7 @@ import type {
   Incident,
   ReviewStatus,
   SeverityLevel,
+  UserRole,
 } from '../types/incident.ts';
 
 interface OverviewPageProps {
@@ -33,6 +42,20 @@ interface OverviewPageProps {
   onSelectIncident: (id: string) => void;
   onNavigate: (route: NavRoute) => void;
   onFilterQueue: (severity?: SeverityLevel | 'all', status?: string) => void;
+  isAuthenticated?: boolean;
+  userRole?: UserRole | null;
+  onOpenAuthModal?: (mode?: AuthModalMode) => void;
+  onOpenCopilot?: () => void;
+}
+
+const WELCOME_DISMISSED_KEY = 'floodlens_welcome_dismissed';
+
+function readWelcomeDismissed(): boolean {
+  try {
+    return typeof window !== 'undefined' && window.localStorage.getItem(WELCOME_DISMISSED_KEY) === '1';
+  } catch {
+    return false;
+  }
 }
 
 // Preserved exact DEMO basin coordinate bounds (matching LiveIncidentsPage)
@@ -95,9 +118,27 @@ export function OverviewPage({
   onSelectIncident,
   onNavigate,
   onFilterQueue,
+  isAuthenticated = false,
+  userRole = null,
+  onOpenAuthModal,
+  onOpenCopilot,
 }: OverviewPageProps) {
   const [mapFilter, setMapFilter] = useState<'all' | 'priority' | 'field'>('all');
   const [focusedMarkerId, setFocusedMarkerId] = useState<string | null>(null);
+  const [welcomeDismissed, setWelcomeDismissed] = useState<boolean>(readWelcomeDismissed);
+
+  const toggleWelcomeGuide = (dismiss: boolean) => {
+    setWelcomeDismissed(dismiss);
+    try {
+      if (dismiss) {
+        window.localStorage.setItem(WELCOME_DISMISSED_KEY, '1');
+      } else {
+        window.localStorage.removeItem(WELCOME_DISMISSED_KEY);
+      }
+    } catch {
+      // Ignore storage errors in restricted browsing contexts
+    }
+  };
 
   const metrics = useMemo(() => {
     const total = incidents.length;
@@ -215,6 +256,138 @@ export function OverviewPage({
 
   return (
     <div className="space-y-6">
+      {/* First-Time Visitor Orientation & Quick-Start Guide (Dismissible, Non-Blocking) */}
+      {!welcomeDismissed && (
+        <section
+          aria-label="Welcome to FloodLens quick start guide"
+          className="bg-white border border-slate-200/90 rounded-xl p-4 sm:p-5 space-y-4"
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div className="space-y-1 min-w-0">
+              <div className="flex items-center gap-2 text-xs font-semibold text-[#0F766E]">
+                <Compass className="w-4 h-4 shrink-0" aria-hidden="true" />
+                <span>Start Here · FloodLens Emergency Intelligence</span>
+              </div>
+              <h2 className="text-base sm:text-lg font-bold text-[#0F2740] leading-snug">
+                Track flood reports, submit field sightings, and review AI-assisted triage
+              </h2>
+              <p className="text-xs sm:text-sm text-slate-600 leading-relaxed max-w-3xl">
+                {isAuthenticated ? (
+                  userRole === 'reviewer' || userRole === 'admin' ? (
+                    <>
+                      Signed in with <strong className="font-semibold text-[#0F2740]">Reviewer</strong>{' '}
+                      access. You can submit field reports, ask the AI Copilot, run Gemini incident
+                      analysis, and record authoritative verification decisions.
+                    </>
+                  ) : (
+                    <>
+                      Signed in as a <strong className="font-semibold text-[#0F2740]">Citizen</strong>.
+                      You can explore all incidents, submit new field flood reports with photos, and
+                      query the AI Copilot. Human verification edits remain reserved for duty reviewers.
+                    </>
+                  )
+                ) : (
+                  <>
+                    You are browsing in <strong className="font-semibold text-[#0F2740]">Guest mode</strong>{' '}
+                    — explore the live map, incident queue, details, and analytics freely. Create a free
+                    account to submit field reports or chat with the AI Copilot.
+                  </>
+                )}
+              </p>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => toggleWelcomeGuide(true)}
+              className="p-2 rounded-lg text-slate-400 hover:text-[#0F2740] hover:bg-slate-100 transition-colors cursor-pointer shrink-0"
+              aria-label="Hide quick start guide"
+              title="Hide quick start guide"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            <button
+              type="button"
+              onClick={() => onNavigate('live-map')}
+              className="group text-left rounded-lg border border-slate-200/90 hover:border-[#0F9488]/60 bg-[#F8FAFC] hover:bg-white p-3.5 transition-colors cursor-pointer flex items-start justify-between gap-3"
+            >
+              <div className="space-y-1 min-w-0">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-[#0F2740] group-hover:text-[#0F9488] transition-colors">
+                  <MapPin className="w-3.5 h-3.5 text-[#0F9488] shrink-0" aria-hidden="true" />
+                  <span>01. Explore Live Map</span>
+                </div>
+                <p className="text-xs text-slate-600 leading-relaxed">
+                  Inspect plotted basin markers, filter critical hazards, and review photo evidence.
+                </p>
+              </div>
+              <ArrowRight className="w-4 h-4 text-slate-400 group-hover:text-[#0F9488] shrink-0 mt-0.5 transition-colors" aria-hidden="true" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onNavigate('submit')}
+              className="group text-left rounded-lg border border-slate-200/90 hover:border-[#0F9488]/60 bg-[#F8FAFC] hover:bg-white p-3.5 transition-colors cursor-pointer flex items-start justify-between gap-3"
+            >
+              <div className="space-y-1 min-w-0">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-[#0F2740] group-hover:text-[#0F9488] transition-colors">
+                  <PlusCircle className="w-3.5 h-3.5 text-[#0F9488] shrink-0" aria-hidden="true" />
+                  <span>02. Submit Field Report</span>
+                </div>
+                <p className="text-xs text-slate-600 leading-relaxed">
+                  Log water depth, location coordinates, and an optional photo for human triage.
+                </p>
+              </div>
+              <ArrowRight className="w-4 h-4 text-slate-400 group-hover:text-[#0F9488] shrink-0 mt-0.5 transition-colors" aria-hidden="true" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onOpenCopilot?.()}
+              className="group text-left rounded-lg border border-slate-200/90 hover:border-[#0F9488]/60 bg-[#F8FAFC] hover:bg-white p-3.5 transition-colors cursor-pointer flex items-start justify-between gap-3"
+            >
+              <div className="space-y-1 min-w-0">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-[#0F2740] group-hover:text-[#0F9488] transition-colors">
+                  <Bot className="w-3.5 h-3.5 text-[#0F9488] shrink-0" aria-hidden="true" />
+                  <span>03. Ask AI Copilot</span>
+                </div>
+                <p className="text-xs text-slate-600 leading-relaxed">
+                  Get grounded answers citing active incident IDs, duplicates, and verification gaps.
+                </p>
+              </div>
+              <ArrowRight className="w-4 h-4 text-slate-400 group-hover:text-[#0F9488] shrink-0 mt-0.5 transition-colors" aria-hidden="true" />
+            </button>
+          </div>
+
+          {!isAuthenticated && onOpenAuthModal && (
+            <div className="pt-3 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <p className="text-xs text-slate-500">
+                Open registration — create an account in seconds with email or Google to unlock reporting &amp; Copilot.
+              </p>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => onOpenAuthModal('signup')}
+                  className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#0F9488] hover:bg-[#0D7F75] text-white text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  <UserPlus className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Create Free Account</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onOpenAuthModal('signin')}
+                  className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-[#0F2740] text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  <LogIn className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Sign In</span>
+                </button>
+              </div>
+            </div>
+          )}
+        </section>
+      )}
+
       {/* Dataset Origin & Operational Context Strip */}
       <div className="bg-white border border-slate-200/90 rounded-xl px-4 sm:px-5 py-3.5 flex flex-col md:flex-row md:items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs sm:text-sm text-slate-600">
@@ -246,14 +419,26 @@ export function OverviewPage({
           )}
         </div>
 
-        <button
-          type="button"
-          onClick={() => onNavigate('live-map')}
-          className="inline-flex items-center gap-1.5 text-xs sm:text-sm font-semibold text-[#0F9488] hover:text-[#0D7F75] transition-colors whitespace-nowrap shrink-0 cursor-pointer self-start md:self-auto"
-        >
-          <span>Open Full Live Map</span>
-          <ArrowRight className="w-4 h-4" aria-hidden="true" />
-        </button>
+        <div className="flex flex-wrap items-center gap-4 shrink-0 self-start md:self-auto">
+          {welcomeDismissed && (
+            <button
+              type="button"
+              onClick={() => toggleWelcomeGuide(false)}
+              className="inline-flex items-center gap-1 text-xs font-medium text-slate-500 hover:text-[#0F2740] transition-colors whitespace-nowrap cursor-pointer"
+            >
+              <HelpCircle className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Quick guide</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => onNavigate('live-map')}
+            className="inline-flex items-center gap-1.5 text-xs sm:text-sm font-semibold text-[#0F9488] hover:text-[#0D7F75] transition-colors whitespace-nowrap cursor-pointer"
+          >
+            <span>Open Full Live Map</span>
+            <ArrowRight className="w-4 h-4" aria-hidden="true" />
+          </button>
+        </div>
       </div>
 
       {/* 4-Column Executive KPI Strip */}
@@ -381,9 +566,9 @@ export function OverviewPage({
               </p>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2 max-w-full">
               <div
-                className="inline-flex items-center p-0.5 rounded-lg bg-[#0B1D30] border border-white/10"
+                className="inline-flex flex-wrap items-center p-0.5 rounded-lg bg-[#0B1D30] border border-white/10 max-w-full"
                 role="group"
                 aria-label="Map marker filter"
               >
@@ -421,7 +606,7 @@ export function OverviewPage({
           </div>
 
           {/* Dark Hydro-Tactical SVG Canvas */}
-          <div className="relative flex-1 min-h-[340px] sm:min-h-[390px] bg-[#0B1D30] overflow-hidden select-none">
+          <div className="relative flex-1 min-h-[290px] sm:min-h-[390px] bg-[#0B1D30] overflow-hidden select-none">
             <svg
               viewBox="0 0 800 520"
               className="w-full h-full object-cover absolute inset-0"
