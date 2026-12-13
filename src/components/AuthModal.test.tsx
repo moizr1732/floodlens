@@ -181,6 +181,23 @@ test('AuthModalView renders empty when closed and renders sign-in, signup, and G
   assert.match(signUpHtml, /aria-label="Show confirm password"/);
   assert.match(signUpHtml, /Already have an account\?/);
   assert.match(signUpHtml, /Create Citizen Account/);
+
+  const linkingHtml = renderToStaticMarkup(
+    React.createElement(
+      AuthModalView,
+      createAuthModalProps({
+        isOpen: true,
+        initialMode: 'signup',
+        pendingGoogleLink: { email: 'moizr1732@gmail.com', providerName: 'Google' },
+      })
+    )
+  );
+  assert.match(linkingHtml, /Link Your Google Account/);
+  assert.match(linkingHtml, /Sign in to link your Google account/);
+  assert.match(linkingHtml, /moizr1732@gmail\.com/);
+  assert.match(linkingHtml, /Sign In &amp; Link Google Account/);
+  assert.match(linkingHtml, /Cancel Google linking/);
+  assert.doesNotMatch(linkingHtml, /Continue with Google/);
 });
 
 test('AuthModalView renders signed-in user email, server-verified role, and sign-out controls', () => {

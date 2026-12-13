@@ -1,5 +1,9 @@
 import type express from 'express';
-import { getFirebaseAuth, getFirebaseProjectId } from './firebaseAdmin.ts';
+import {
+  FirebaseAdminConfigError,
+  getFirebaseAuth,
+  getFirebaseProjectId,
+} from './firebaseAdmin.ts';
 import type { AuthenticatedUser, UserRole } from '../src/types/incident.ts';
 
 export interface VerifiedTokenPayload {
@@ -31,6 +35,9 @@ export interface AuthMiddlewareOptions {
 
 export const AUTH_REQUIRED_ERROR = 'Authentication required.';
 export const AUTH_INVALID_TOKEN_ERROR = 'Invalid or expired authentication token.';
+export const AUTH_SERVICE_UNAVAILABLE_ERROR =
+  'Authentication service is temporarily unavailable. Please try again shortly.';
+export const AUTH_SERVICE_UNAVAILABLE_CODE = 'AUTH_SERVICE_UNAVAILABLE';
 export const REVIEWER_FORBIDDEN_ERROR = 'Reviewer permissions are required for this action.';
 
 /**
@@ -136,18 +143,90 @@ export type TokenVerificationErrorCategory =
   | 'invalid_admin_credential'
   | 'firebase_project_not_found'
   | 'firebase_auth_upstream_error'
+  | 'firebase_auth_network_error'
   | 'firebase_admin_config_error'
   | 'verification_error';
 
+const NETWORK_ERROR_CODES = new Set([
+  'app/network-error',
+  'app/network-timeout',
+  'auth/network-request-failed',
+  'econnrefused',
+  'econnreset',
+  'etimedout',
+  'enotfound',
+  'eai_again',
+  'ehostunreach',
+  'enetunreach',
+  'epipe',
+  'esockettimedout',
+  'fetch_error',
+]);
+
+function extractNormalizedErrorCode(error: unknown): string {
+  if (!error || typeof error !== 'object') {
+    return '';
+  }
+  if ('code' in error && typeof error.code === 'string' && error.code.trim().length > 0) {
+    return error.code.trim().toLowerCase();
+  }
+  if ('errno' in error && typeof error.errno === 'string' && error.errno.trim().length > 0) {
+    return error.errno.trim().toLowerCase();
+  }
+  if (
+    'cause' in error &&
+    error.cause &&
+    typeof error.cause === 'object' &&
+    'code' in error.cause &&
+    typeof error.cause.code === 'string'
+  ) {
+    return error.cause.code.trim().toLowerCase();
+  }
+  return '';
+}
+
+function extractErrorMessage(error: unknown): string {
+  if (error instanceof Error && typeof error.message === 'string') {
+    return error.message;
+  }
+  if (error && typeof error === 'object' && 'message' in error && typeof error.message === 'string') {
+    return error.message;
+  }
+  return '';
+}
+
 /**
- * Maps an arbitrary Firebase Admin / config error to a fixed allowlisted diagnostic category.
+ * Returns true when a token verification failure is caused by server/Firebase infrastructure,
+ * IAM permissions, admin credentials, project configuration, or upstream network outages
+ * rather than an invalid/expired/revoked client token.
+ */
+export function isAuthInfrastructureErrorCategory(
+  category: TokenVerificationErrorCategory
+): boolean {
+  return (
+    category === 'service_account_missing_auth_iam_permission' ||
+    category === 'invalid_admin_credential' ||
+    category === 'firebase_project_not_found' ||
+    category === 'firebase_auth_upstream_error' ||
+    category === 'firebase_auth_network_error' ||
+    category === 'firebase_admin_config_error'
+  );
+}
+
+/**
+ * Maps an arbitrary Firebase Admin / config / network error to a fixed allowlisted diagnostic category.
  * Never returns raw error messages, tokens, credentials, hostnames, or stack traces.
  */
 export function classifyTokenVerificationError(error: unknown): TokenVerificationErrorCategory {
-  const code =
-    error && typeof error === 'object' && 'code' in error && typeof error.code === 'string'
-      ? error.code.trim().toLowerCase()
-      : '';
+  if (error instanceof FirebaseAdminConfigError) {
+    return 'firebase_admin_config_error';
+  }
+
+  const code = extractNormalizedErrorCode(error);
+
+  if (NETWORK_ERROR_CODES.has(code)) {
+    return 'firebase_auth_network_error';
+  }
 
   switch (code) {
     case 'auth/id-token-expired':
@@ -159,20 +238,47 @@ export function classifyTokenVerificationError(error: unknown): TokenVerificatio
     case 'auth/user-not-found':
       return 'user_not_found';
     case 'auth/argument-error':
+    case 'auth/invalid-id-token':
       return 'invalid_token_format_or_signature';
     case 'auth/insufficient-permission':
       return 'service_account_missing_auth_iam_permission';
     case 'auth/invalid-credential':
+    case 'app/invalid-credential':
       return 'invalid_admin_credential';
     case 'auth/project-not-found':
       return 'firebase_project_not_found';
     case 'auth/internal-error':
+    case 'auth/too-many-requests':
+    case 'app/internal-error':
       return 'firebase_auth_upstream_error';
     case 'firebase_admin_config_error':
+    case 'app/no-app':
+    case 'auth/auth-domain-config-required':
       return 'firebase_admin_config_error';
     default:
-      return 'verification_error';
+      break;
   }
+
+  // Fallback inspection strictly for unmistakable server-side IAM, credential, or network errors
+  // when upstream libraries throw plain Error instances without an auth/* error code.
+  const message = extractErrorMessage(error);
+  if (message) {
+    if (/insufficient permission|permission_denied|identitytoolkit.*403|caller does not have permission/i.test(message)) {
+      return 'service_account_missing_auth_iam_permission';
+    }
+    if (/could not refresh access token|invalid_grant|invalid jwt signature|unable to get access token/i.test(message)) {
+      return 'invalid_admin_credential';
+    }
+    if (
+      /econnrefused|econnreset|etimedout|enotfound|eai_again|ehostunreach|enetunreach|esockettimedout|error fetching public keys|failed to fetch public keys|backend unreachable|network timeout|socket hang up/i.test(
+        message
+      )
+    ) {
+      return 'firebase_auth_network_error';
+    }
+  }
+
+  return 'verification_error';
 }
 
 function getTokenProjectValidationIssue(
@@ -272,6 +378,17 @@ export function createAuthMiddlewares(options: AuthMiddlewareOptions = {}): {
     } catch (err) {
       // Fail closed: log only allowlisted diagnostic category + endpoint, never raw SDK errors, tokens, headers, or stack traces.
       const category = classifyTokenVerificationError(err);
+      if (isAuthInfrastructureErrorCategory(category)) {
+        console.warn(
+          `[FloodLens][Auth] Authentication service unavailable during token verification (HTTP 503, endpoint=${safeEndpoint}, category=${category})`
+        );
+        res.status(503).json({
+          error: AUTH_SERVICE_UNAVAILABLE_ERROR,
+          code: AUTH_SERVICE_UNAVAILABLE_CODE,
+        });
+        return null;
+      }
+
       console.warn(
         `[FloodLens][Auth] Token verification failed (HTTP 401, endpoint=${safeEndpoint}, category=${category})`
       );

@@ -2,8 +2,13 @@ import { getApp, getApps, initializeApp, type FirebaseApp } from 'firebase/app';
 import {
   browserLocalPersistence,
   getAuth,
+  GoogleAuthProvider,
+  linkWithCredential,
   setPersistence,
   type Auth,
+  type AuthCredential,
+  type AuthError,
+  type User,
 } from 'firebase/auth';
 
 export interface FirebaseClientConfig {
@@ -11,6 +16,16 @@ export interface FirebaseClientConfig {
   authDomain: string;
   projectId: string;
   appId: string;
+}
+
+export interface PendingGoogleLinkInfo {
+  email: string | null;
+  providerName: 'Google';
+}
+
+export interface PendingGoogleCredentialRecord {
+  email: string | null;
+  credential: AuthCredential;
 }
 
 export type FirebaseEnvSource = Partial<{
@@ -163,6 +178,57 @@ export function getFirebaseClientAuth(envSource?: FirebaseEnvSource): Auth {
     cachedAuth = auth;
   }
   return auth;
+}
+
+/**
+ * Extracts a pending Google OAuth credential from Firebase's
+ * `auth/account-exists-with-different-credential` error so it can be held strictly
+ * in memory until the user proves ownership of the existing provider account.
+ */
+export function extractPendingGoogleLinkFromError(
+  error: unknown
+): PendingGoogleCredentialRecord | null {
+  if (
+    !error ||
+    typeof error !== 'object' ||
+    !('code' in error) ||
+    error.code !== 'auth/account-exists-with-different-credential'
+  ) {
+    return null;
+  }
+
+  const rawEmail =
+    'customData' in error &&
+    error.customData &&
+    typeof error.customData === 'object' &&
+    'email' in error.customData &&
+    typeof error.customData.email === 'string'
+      ? error.customData.email.trim().toLowerCase()
+      : '';
+
+  try {
+    const credential = GoogleAuthProvider.credentialFromError(error as AuthError);
+    if (!credential) {
+      return null;
+    }
+    return {
+      email: rawEmail.length > 0 ? rawEmail : null,
+      credential,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Links an in-memory Google AuthCredential to an already-authenticated Firebase user.
+ */
+export async function linkPendingGoogleCredential(
+  user: User,
+  credential: AuthCredential
+): Promise<User> {
+  const result = await linkWithCredential(user, credential);
+  return result.user;
 }
 
 /**

@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   Eye,
   EyeOff,
+  Link2,
   Loader2,
   LogIn,
   LogOut,
@@ -13,7 +14,11 @@ import {
   Waves,
   X,
 } from 'lucide-react';
-import { useAuth, type AuthContextValue } from '../contexts/AuthContext.tsx';
+import {
+  useAuth,
+  type AuthContextValue,
+  type PendingGoogleLinkInfo,
+} from '../contexts/AuthContext.tsx';
 import type { AuthenticatedUser, UserRole } from '../types/incident.ts';
 
 export type AuthModalMode = 'signin' | 'signup';
@@ -68,11 +73,14 @@ export interface AuthModalViewProps {
   isAuthenticated: boolean;
   authError: string | null;
   isAuthConfigured: boolean;
+  pendingGoogleLink?: PendingGoogleLinkInfo | null;
   signInWithEmail: AuthContextValue['signInWithEmail'];
   signUpWithEmail: AuthContextValue['signUpWithEmail'];
   signInWithGoogle: AuthContextValue['signInWithGoogle'];
   signOut: AuthContextValue['signOut'];
   refreshUserRole: AuthContextValue['refreshUserRole'];
+  clearAuthError?: AuthContextValue['clearAuthError'];
+  cancelPendingGoogleLink?: AuthContextValue['cancelPendingGoogleLink'];
 }
 
 export function AuthModalView({
@@ -85,15 +93,18 @@ export function AuthModalView({
   isAuthenticated,
   authError,
   isAuthConfigured,
+  pendingGoogleLink = null,
   signInWithEmail,
   signUpWithEmail,
   signInWithGoogle,
   signOut,
   refreshUserRole,
+  clearAuthError,
+  cancelPendingGoogleLink,
 }: AuthModalViewProps) {
-  const [mode, setMode] = useState<AuthModalMode>(initialMode);
+  const [mode, setMode] = useState<AuthModalMode>(pendingGoogleLink ? 'signin' : initialMode);
   const [displayName, setDisplayName] = useState('');
-  const [email, setEmail] = useState('');
+  const [email, setEmail] = useState(pendingGoogleLink?.email ?? '');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -106,24 +117,57 @@ export function AuthModalView({
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
   const emailInputRef = useRef<HTMLInputElement>(null);
+  const passwordInputRef = useRef<HTMLInputElement>(null);
 
-  // Reset form state when modal opens or switches mode
+  // Reset form state and clear stale errors when modal opens.
   useEffect(() => {
     if (!isOpen) return;
-    setMode(initialMode);
+    setMode(pendingGoogleLink ? 'signin' : initialMode);
     setLocalError(null);
     setStatusMessage(null);
+    clearAuthError?.();
+    if (pendingGoogleLink?.email) {
+      setEmail(pendingGoogleLink.email);
+    }
     setPassword('');
     setConfirmPassword('');
     setShowPassword(false);
     setShowConfirmPassword(false);
     const timer = window.setTimeout(() => {
       if (!isAuthenticated) {
-        emailInputRef.current?.focus();
+        if (pendingGoogleLink?.email) {
+          passwordInputRef.current?.focus();
+        } else {
+          emailInputRef.current?.focus();
+        }
       }
     }, 40);
     return () => window.clearTimeout(timer);
-  }, [isOpen, initialMode, isAuthenticated]);
+    // Intentionally omit isAuthenticated so post-sign-in account-linking errors stay visible.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, initialMode]);
+
+  // When a Google provider collision triggers account linking, switch to Sign In and prefill email.
+  useEffect(() => {
+    if (!isOpen || !pendingGoogleLink) return;
+    setMode('signin');
+    setConfirmPassword('');
+    setShowConfirmPassword(false);
+    if (pendingGoogleLink.email) {
+      setEmail(pendingGoogleLink.email);
+      const timer = window.setTimeout(() => {
+        passwordInputRef.current?.focus();
+      }, 40);
+      return () => window.clearTimeout(timer);
+    }
+  }, [isOpen, pendingGoogleLink]);
+
+  const handleClose = () => {
+    setLocalError(null);
+    setStatusMessage(null);
+    clearAuthError?.();
+    onClose();
+  };
 
   // Escape-key dismissal
   useEffect(() => {
@@ -131,11 +175,12 @@ export function AuthModalView({
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !submitting && !googleLoading && !signingOut) {
         e.preventDefault();
-        onClose();
+        handleClose();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen, onClose, submitting, googleLoading, signingOut]);
 
   if (!isOpen) {
@@ -152,6 +197,18 @@ export function AuthModalView({
     setShowConfirmPassword(false);
     setLocalError(null);
     setStatusMessage(null);
+    clearAuthError?.();
+    if (nextMode === 'signup' && pendingGoogleLink) {
+      cancelPendingGoogleLink?.();
+    }
+  };
+
+  const handleCancelGoogleLink = () => {
+    if (busy) return;
+    setLocalError(null);
+    setStatusMessage(null);
+    cancelPendingGoogleLink?.();
+    clearAuthError?.();
   };
 
   const handleEmailSubmit = async (e: FormEvent) => {
@@ -182,6 +239,7 @@ export function AuthModalView({
     setSubmitting(true);
     setLocalError(null);
     setStatusMessage(null);
+    clearAuthError?.();
     try {
       if (mode === 'signin') {
         await signInWithEmail(trimmedEmail, password);
@@ -190,7 +248,7 @@ export function AuthModalView({
       }
       setPassword('');
       setConfirmPassword('');
-      onClose();
+      handleClose();
     } catch (err) {
       setLocalError(err instanceof Error ? err.message : 'Authentication failed. Please try again.');
     } finally {
@@ -203,9 +261,10 @@ export function AuthModalView({
     setGoogleLoading(true);
     setLocalError(null);
     setStatusMessage(null);
+    clearAuthError?.();
     try {
       await signInWithGoogle();
-      onClose();
+      handleClose();
     } catch (err) {
       setLocalError(
         err instanceof Error ? err.message : 'Google sign-in could not be completed.'
@@ -220,6 +279,7 @@ export function AuthModalView({
     setRefreshingRole(true);
     setLocalError(null);
     setStatusMessage(null);
+    clearAuthError?.();
     try {
       const updatedRole = await refreshUserRole();
       if (updatedRole) {
@@ -239,9 +299,10 @@ export function AuthModalView({
     setSigningOut(true);
     setLocalError(null);
     setStatusMessage(null);
+    clearAuthError?.();
     try {
       await signOut();
-      onClose();
+      handleClose();
     } catch (err) {
       setLocalError(err instanceof Error ? err.message : 'Sign-out failed. Please try again.');
     } finally {
@@ -260,7 +321,7 @@ export function AuthModalView({
       <div
         className="fixed inset-0 bg-[#0B1D30]/60 backdrop-blur-[1px]"
         onClick={() => {
-          if (!busy) onClose();
+          if (!busy) handleClose();
         }}
         aria-hidden="true"
       />
@@ -280,22 +341,26 @@ export function AuthModalView({
               >
                 {isAuthenticated
                   ? 'FloodLens Account'
-                  : mode === 'signup'
-                    ? 'Create FloodLens Account'
-                    : 'Sign In to FloodLens'}
+                  : pendingGoogleLink
+                    ? 'Link Your Google Account'
+                    : mode === 'signup'
+                      ? 'Create FloodLens Account'
+                      : 'Sign In to FloodLens'}
               </h2>
               <p className="text-[11px] text-slate-300 truncate">
                 {isAuthenticated
                   ? 'Server-verified session & role'
-                  : mode === 'signup'
-                    ? 'Open public registration — start reporting immediately'
-                    : 'Sign in for incident reporting, Copilot, or review'}
+                  : pendingGoogleLink
+                    ? 'Verify your existing Email & Password to connect Google'
+                    : mode === 'signup'
+                      ? 'Open public registration — start reporting immediately'
+                      : 'Sign in for incident reporting, Copilot, or review'}
               </p>
             </div>
           </div>
           <button
             type="button"
-            onClick={onClose}
+            onClick={handleClose}
             disabled={busy}
             aria-label="Close authentication modal"
             className="p-2 rounded-lg text-slate-300 hover:text-white hover:bg-[#173A59] disabled:opacity-50 transition-colors cursor-pointer shrink-0"
@@ -468,6 +533,52 @@ export function AuthModalView({
                 </button>
               </div>
 
+              {pendingGoogleLink && (
+                <div
+                  role="status"
+                  className="rounded-lg bg-[#F0FDFA] border border-[#99F6E4] px-3.5 py-3 text-xs text-[#0F2740] space-y-2"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-start gap-2 min-w-0">
+                      <Link2
+                        className="w-4 h-4 text-[#0F766E] shrink-0 mt-0.5"
+                        aria-hidden="true"
+                      />
+                      <div className="space-y-1">
+                        <p className="font-semibold text-[#0F2740]">
+                          Sign in to link your Google account
+                        </p>
+                        <p className="text-slate-700 leading-relaxed">
+                          {pendingGoogleLink.email ? (
+                            <>
+                              An account already exists for{' '}
+                              <span className="font-semibold">{pendingGoogleLink.email}</span>.
+                              Enter your existing password below to verify ownership and link
+                              Google without creating a duplicate account.
+                            </>
+                          ) : (
+                            <>
+                              Enter your existing Email &amp; Password below to verify ownership
+                              and link your Google account without creating a duplicate account.
+                            </>
+                          )}
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+                  <div className="flex justify-end">
+                    <button
+                      type="button"
+                      onClick={handleCancelGoogleLink}
+                      disabled={busy}
+                      className="text-[11px] font-semibold text-[#0F766E] hover:text-[#0F2740] underline underline-offset-2 disabled:opacity-50 cursor-pointer"
+                    >
+                      Cancel Google linking
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {activeError && (
                 <div
                   role="alert"
@@ -536,6 +647,7 @@ export function AuthModalView({
                   </label>
                   <div className="relative">
                     <input
+                      ref={passwordInputRef}
                       id="auth-password"
                       type={showPassword ? 'text' : 'password'}
                       required
@@ -612,55 +724,65 @@ export function AuthModalView({
                   <span>
                     {submitting
                       ? mode === 'signin'
-                        ? 'Signing In...'
+                        ? pendingGoogleLink
+                          ? 'Signing In & Linking...'
+                          : 'Signing In...'
                         : 'Creating Account...'
                       : mode === 'signin'
-                        ? 'Sign In with Email'
+                        ? pendingGoogleLink
+                          ? 'Sign In & Link Google Account'
+                          : 'Sign In with Email'
                         : 'Create Citizen Account'}
                   </span>
                 </button>
               </form>
 
-              {/* Divider */}
-              <div className="relative flex items-center py-0.5">
-                <div className="flex-1 border-t border-slate-200" />
-                <span className="px-3 text-[11px] font-medium text-slate-400 uppercase tracking-wider">
-                  or
-                </span>
-                <div className="flex-1 border-t border-slate-200" />
-              </div>
+              {!pendingGoogleLink && (
+                <>
+                  {/* Divider */}
+                  <div className="relative flex items-center py-0.5">
+                    <div className="flex-1 border-t border-slate-200" />
+                    <span className="px-3 text-[11px] font-medium text-slate-400 uppercase tracking-wider">
+                      or
+                    </span>
+                    <div className="flex-1 border-t border-slate-200" />
+                  </div>
 
-              {/* Google Popup Sign-In */}
-              <button
-                type="button"
-                onClick={() => void handleGoogleSignIn()}
-                disabled={busy || !isAuthConfigured}
-                className="w-full inline-flex items-center justify-center gap-2.5 px-4 py-2.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-55 text-sm font-semibold text-[#0F2740] transition-colors cursor-pointer"
-              >
-                {googleLoading ? (
-                  <Loader2 className="w-4 h-4 animate-spin text-[#0F9488]" aria-hidden="true" />
-                ) : (
-                  <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
-                    <path
-                      fill="#4285F4"
-                      d="M23.49 12.27c0-.79-.07-1.54-.19-2.27H12v4.51h6.47c-.29 1.48-1.14 2.73-2.4 3.58v3h3.86c2.26-2.09 3.56-5.17 3.56-8.82z"
-                    />
-                    <path
-                      fill="#34A853"
-                      d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.86-3c-1.08.72-2.45 1.16-4.07 1.16-3.13 0-5.78-2.11-6.73-4.96H1.29v3.09C3.26 21.3 7.31 24 12 24z"
-                    />
-                    <path
-                      fill="#FBBC05"
-                      d="M5.27 14.29c-.25-.72-.38-1.49-.38-2.29s.14-1.57.38-2.29V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.98-3.09z"
-                    />
-                    <path
-                      fill="#EA4335"
-                      d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.98 3.09c.95-2.85 3.6-4.96 6.73-4.96z"
-                    />
-                  </svg>
-                )}
-                <span>{googleLoading ? 'Opening Google Sign-In...' : 'Continue with Google'}</span>
-              </button>
+                  {/* Google Popup Sign-In */}
+                  <button
+                    type="button"
+                    onClick={() => void handleGoogleSignIn()}
+                    disabled={busy || !isAuthConfigured}
+                    className="w-full inline-flex items-center justify-center gap-2.5 px-4 py-2.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-55 text-sm font-semibold text-[#0F2740] transition-colors cursor-pointer"
+                  >
+                    {googleLoading ? (
+                      <Loader2 className="w-4 h-4 animate-spin text-[#0F9488]" aria-hidden="true" />
+                    ) : (
+                      <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+                        <path
+                          fill="#4285F4"
+                          d="M23.49 12.27c0-.79-.07-1.54-.19-2.27H12v4.51h6.47c-.29 1.48-1.14 2.73-2.4 3.58v3h3.86c2.26-2.09 3.56-5.17 3.56-8.82z"
+                        />
+                        <path
+                          fill="#34A853"
+                          d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.86-3c-1.08.72-2.45 1.16-4.07 1.16-3.13 0-5.78-2.11-6.73-4.96H1.29v3.09C3.26 21.3 7.31 24 12 24z"
+                        />
+                        <path
+                          fill="#FBBC05"
+                          d="M5.27 14.29c-.25-.72-.38-1.49-.38-2.29s.14-1.57.38-2.29V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.98-3.09z"
+                        />
+                        <path
+                          fill="#EA4335"
+                          d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.98 3.09c.95-2.85 3.6-4.96 6.73-4.96z"
+                        />
+                      </svg>
+                    )}
+                    <span>
+                      {googleLoading ? 'Opening Google Sign-In...' : 'Continue with Google'}
+                    </span>
+                  </button>
+                </>
+              )}
 
               <div className="pt-1 text-center text-xs text-slate-600">
                 {mode === 'signin' ? (
@@ -722,11 +844,14 @@ export function AuthModal({ isOpen, onClose, initialMode = 'signin' }: AuthModal
       isAuthenticated={auth.isAuthenticated}
       authError={auth.authError}
       isAuthConfigured={auth.isAuthConfigured}
+      pendingGoogleLink={auth.pendingGoogleLink}
       signInWithEmail={auth.signInWithEmail}
       signUpWithEmail={auth.signUpWithEmail}
       signInWithGoogle={auth.signInWithGoogle}
       signOut={auth.signOut}
       refreshUserRole={auth.refreshUserRole}
+      clearAuthError={auth.clearAuthError}
+      cancelPendingGoogleLink={auth.cancelPendingGoogleLink}
     />
   );
 }

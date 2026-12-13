@@ -924,3 +924,278 @@ test('explicit signIn/signUp/Google preserve 401 session error without double wr
   );
 });
 
+test('regression: forced getIdToken(true) re-firing onIdTokenChanged cannot create an infinite /api/auth/me 401 retry loop, and 503 preserves browser session', async () => {
+  // Part A: Replicate real Firebase Auth behavior where getIdToken(true) invokes onIdTokenChanged
+  const tokenListenerRef: { current: ((user: FirebaseUserLike | null) => void) | null } = {
+    current: null,
+  };
+  let verifyCalls = 0;
+  let refreshCalls = 0;
+  let signOutCalls = 0;
+  let currentToken = 'cached-expired-jwt';
+
+  const realisticUser: FirebaseUserLike = {
+    uid: 'uid-loop-guard',
+    email: 'user@example.org',
+    getIdToken: async (forceRefresh = false) => {
+      if (forceRefresh) {
+        refreshCalls += 1;
+        currentToken = `forced-refresh-jwt-${refreshCalls}`;
+        // Real Firebase Auth notifies onIdTokenChanged both synchronously and via microtask
+        tokenListenerRef.current?.(realisticUser);
+        queueMicrotask(() => tokenListenerRef.current?.(realisticUser));
+      }
+      return currentToken;
+    },
+  };
+
+  const loopAdapter: FirebaseAuthAdapter = {
+    isConfigured: () => true,
+    getConfigError: () => null,
+    getCurrentUser: () => realisticUser,
+    onIdTokenChanged: (cb) => {
+      tokenListenerRef.current = cb;
+      return () => {
+        if (tokenListenerRef.current === cb) tokenListenerRef.current = null;
+      };
+    },
+    signInWithEmail: async () => realisticUser,
+    signUpWithEmail: async () => realisticUser,
+    signInWithGoogle: async () => realisticUser,
+    signOut: async () => {
+      signOutCalls += 1;
+      tokenListenerRef.current?.(null);
+    },
+  };
+
+  const loopManager = new AuthSessionManager({
+    adapter: loopAdapter,
+    verifyCurrentUser: async () => {
+      verifyCalls += 1;
+      throw new IncidentApiError('Invalid or expired authentication token.', 401, 'AUTH_EXPIRED');
+    },
+  });
+
+  const stopLoop = loopManager.start();
+  tokenListenerRef.current?.(realisticUser);
+  await flushMicrotasks();
+  await flushMicrotasks();
+
+  assert.equal(verifyCalls, 2, 'Must cap /api/auth/me calls at 2 (initial + 1 forced refresh)');
+  assert.equal(refreshCalls, 1, 'Must call getIdToken(true) at most once after 401');
+  assert.equal(signOutCalls, 1, 'Must execute signOut exactly once on persistent 401');
+  assert.equal(loopManager.getState().isAuthenticated, false);
+  assert.match(
+    loopManager.getState().authError ?? '',
+    /session could not be verified or has expired/i,
+    'Preserves readable 401 error even after internal signOut emits null'
+  );
+  stopLoop();
+
+  // Part B: Backend 503 (Firebase IAM / network outage) must NOT force-refresh, NOT loop, and NOT sign out persisted session
+  let verify503Calls = 0;
+  let refresh503Calls = 0;
+  let signOut503Calls = 0;
+  const listener503Ref: { current: ((user: FirebaseUserLike | null) => void) | null } = {
+    current: null,
+  };
+
+  const persistedUser: FirebaseUserLike = {
+    uid: 'uid-persisted-session',
+    email: 'persisted@example.org',
+    getIdToken: async (forceRefresh = false) => {
+      if (forceRefresh) {
+        refresh503Calls += 1;
+        return `unexpected-refresh-${refresh503Calls}`;
+      }
+      return 'valid-persisted-jwt';
+    },
+  };
+
+  const persistedAdapter: FirebaseAuthAdapter = {
+    isConfigured: () => true,
+    getConfigError: () => null,
+    getCurrentUser: () => persistedUser,
+    onIdTokenChanged: (cb) => {
+      listener503Ref.current = cb;
+      return () => {
+        if (listener503Ref.current === cb) listener503Ref.current = null;
+      };
+    },
+    signInWithEmail: async () => persistedUser,
+    signUpWithEmail: async () => persistedUser,
+    signInWithGoogle: async () => persistedUser,
+    signOut: async () => {
+      signOut503Calls += 1;
+    },
+  };
+
+  const manager503 = new AuthSessionManager({
+    adapter: persistedAdapter,
+    verifyCurrentUser: async () => {
+      verify503Calls += 1;
+      throw new IncidentApiError(
+        'Authentication service is temporarily unavailable. Please try again shortly.',
+        503,
+        'AUTH_SERVICE_UNAVAILABLE'
+      );
+    },
+  });
+
+  const stop503 = manager503.start();
+  listener503Ref.current?.(persistedUser);
+  await flushMicrotasks();
+
+  assert.equal(verify503Calls, 1, '503 must not retry /api/auth/me');
+  assert.equal(refresh503Calls, 0, '503 must never trigger forced getIdToken(true)');
+  assert.equal(signOut503Calls, 0, '503 must preserve Firebase persistent browser session');
+  assert.equal(manager503.getState().isAuthenticated, false);
+  assert.match(manager503.getState().authError ?? '', /temporarily unavailable/i);
+  assert.equal(await manager503.getIdToken(false), 'valid-persisted-jwt');
+  stop503();
+});
+
+test('regression: safe Google account linking requires existing-provider authentication, blocks email mismatch, handles link failures, and clears stale errors', async () => {
+  const pendingCredToken = { providerId: 'google.com', secretRef: 'in-memory-only' };
+  let linkedCredentials: Array<{ uid: string; cred: unknown }> = [];
+  let linkErrorToThrow: unknown = null;
+  let signInEmailResult: FirebaseUserLike;
+
+  const existingUser: FirebaseUserLike = {
+    uid: 'uid-existing-email',
+    email: 'moizr1732@gmail.com',
+    getIdToken: async (forceRefresh = false) =>
+      forceRefresh ? 'linked-fresh-jwt' : 'linked-initial-jwt',
+  };
+  const otherUser: FirebaseUserLike = {
+    uid: 'uid-different-email',
+    email: 'someone.else@example.org',
+    getIdToken: async () => 'other-user-jwt',
+  };
+  signInEmailResult = existingUser;
+
+  const linkingAdapter: FirebaseAuthAdapter = {
+    isConfigured: () => true,
+    getConfigError: () => null,
+    getCurrentUser: () => signInEmailResult,
+    onIdTokenChanged: () => () => {},
+    signInWithEmail: async () => signInEmailResult,
+    signUpWithEmail: async () => existingUser,
+    signInWithGoogle: async () => {
+      throw Object.assign(new Error('Account exists with different credential'), {
+        code: 'auth/account-exists-with-different-credential',
+        customData: { email: 'moizr1732@gmail.com' },
+      });
+    },
+    signOut: async () => {},
+    extractPendingGoogleLink: (err) => {
+      if (
+        err &&
+        typeof err === 'object' &&
+        'code' in err &&
+        err.code === 'auth/account-exists-with-different-credential'
+      ) {
+        return { email: 'moizr1732@gmail.com', credential: pendingCredToken };
+      }
+      return null;
+    },
+    linkCredential: async (user, credential) => {
+      if (linkErrorToThrow) {
+        throw linkErrorToThrow;
+      }
+      linkedCredentials.push({ uid: user.uid, cred: credential });
+      return user;
+    },
+  };
+
+  const manager = new AuthSessionManager({
+    adapter: linkingAdapter,
+    verifyCurrentUser: async (token) => ({
+      uid: token === 'other-user-jwt' ? 'uid-different-email' : 'uid-existing-email',
+      email: token === 'other-user-jwt' ? 'someone.else@example.org' : 'moizr1732@gmail.com',
+      emailVerified: true,
+      displayName: 'Moiz',
+      role: 'reviewer',
+      isAnonymous: false,
+    }),
+  });
+
+  // 1. Google sign-in hits provider collision -> stores pending link in memory, does NOT merge automatically
+  await assert.rejects(
+    () => manager.signInWithGoogle(),
+    /already exists for moizr1732@gmail\.com.*link your Google account/i
+  );
+  assert.deepEqual(manager.getState().pendingGoogleLink, {
+    email: 'moizr1732@gmail.com',
+    providerName: 'Google',
+  });
+  assert.equal(linkedCredentials.length, 0, 'Must never link before user proves ownership');
+
+  // 2. clearAuthError clears stale error without wiping pendingGoogleLink
+  manager.clearAuthError();
+  assert.equal(manager.getState().authError, null);
+  assert.equal(manager.getState().pendingGoogleLink?.email, 'moizr1732@gmail.com');
+
+  // 3. Signing in with matching email/password proves ownership and safely links Google credential
+  const verified = await manager.signInWithEmail('moizr1732@gmail.com', 'CorrectPass123!');
+  assert.equal(verified.uid, 'uid-existing-email');
+  assert.equal(verified.role, 'reviewer');
+  assert.equal(linkedCredentials.length, 1);
+  assert.equal(linkedCredentials[0].uid, 'uid-existing-email');
+  assert.equal(linkedCredentials[0].cred, pendingCredToken);
+  assert.equal(manager.getState().pendingGoogleLink, null, 'Pending credential cleared after link');
+  assert.equal(manager.getState().authError, null);
+
+  // 4. Signing in with a DIFFERENT email must NOT link the pending Google credential
+  linkedCredentials = [];
+  signInEmailResult = otherUser;
+  await assert.rejects(() => manager.signInWithGoogle(), /link your Google account/i);
+  await assert.rejects(
+    () => manager.signInWithEmail('someone.else@example.org', 'OtherPass123!'),
+    /linking was cancelled.*does not match/i
+  );
+  assert.equal(linkedCredentials.length, 0, 'Must never link mismatched email accounts');
+  assert.equal(manager.getState().pendingGoogleLink, null);
+
+  // 5. Linking failure (e.g. credential already in use) reports clear error and clears pending credential
+  signInEmailResult = existingUser;
+  linkErrorToThrow = Object.assign(new Error('raw internal credential error'), {
+    code: 'auth/credential-already-in-use',
+  });
+  await assert.rejects(() => manager.signInWithGoogle(), /link your Google account/i);
+  await assert.rejects(
+    () => manager.signInWithEmail('moizr1732@gmail.com', 'CorrectPass123!'),
+    /already linked to another FloodLens account/i
+  );
+  assert.equal(manager.getState().pendingGoogleLink, null);
+
+  // 6. Expanded error mapping covers storage, network TypeError, weak password, duplicate email, and 503
+  assert.match(
+    mapFirebaseAuthError({ code: 'auth/web-storage-unsupported' }),
+    /browser storage/i
+  );
+  assert.match(
+    mapFirebaseAuthError({ code: 'auth/weak-password' }),
+    /at least 6 characters/i
+  );
+  assert.match(
+    mapFirebaseAuthError({ code: 'auth/email-already-in-use' }),
+    /already exists.*sign in instead/i
+  );
+  assert.match(
+    mapFirebaseAuthError(new TypeError('Failed to fetch')),
+    /network error/i
+  );
+  assert.match(
+    mapFirebaseAuthError(
+      new IncidentApiError('Unavailable', 503, 'AUTH_SERVICE_UNAVAILABLE')
+    ),
+    /temporarily unavailable/i
+  );
+  assert.match(
+    mapFirebaseAuthError({ code: 'auth/internal-error' }),
+    /temporary error/i
+  );
+});
+
+

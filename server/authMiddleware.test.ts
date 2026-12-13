@@ -3,11 +3,15 @@ import type { AddressInfo } from 'node:net';
 import test from 'node:test';
 import { createApiApp, sanitizePublicIncident, type ServerDependencies } from '../server.ts';
 import { FirestoreUnavailableError } from './incidentRepository.ts';
+import { FirebaseAdminConfigError } from './firebaseAdmin.ts';
 import {
   AUTH_INVALID_TOKEN_ERROR,
   AUTH_REQUIRED_ERROR,
+  AUTH_SERVICE_UNAVAILABLE_CODE,
+  AUTH_SERVICE_UNAVAILABLE_ERROR,
   classifyTokenVerificationError,
   extractBearerToken,
+  isAuthInfrastructureErrorCategory,
   parseReviewerAllowlist,
   resolveUserRole,
   REVIEWER_FORBIDDEN_ERROR,
@@ -398,7 +402,7 @@ test('integration: missing or malformed Authorization header fails closed with H
   });
 });
 
-test('integration: expired, revoked, wrong-project, wrong-issuer, and unavailable verifier tokens fail closed with sanitized 401 and checkRevoked=true', async () => {
+test('integration: expired, revoked, wrong-project, wrong-issuer, and malformed tokens fail closed with sanitized 401 and checkRevoked=true', async () => {
   const verifyCalls: Array<{ token: string; checkRevoked?: boolean }> = [];
   const loggedWarnings: string[] = [];
   const originalWarn = console.warn;
@@ -417,7 +421,6 @@ test('integration: expired, revoked, wrong-project, wrong-issuer, and unavailabl
         const badTokens = [
           'expired-token',
           'revoked-token',
-          'auth-unavailable-token',
           'wrong-project-token',
           'wrong-issuer-token',
           'unknown-token',
@@ -434,6 +437,17 @@ test('integration: expired, revoked, wrong-project, wrong-issuer, and unavailabl
           assert.doesNotMatch(text, /secret-xyz-123|ECONNREFUSED|id-token-revoked|internal-host/i);
           assert.ok(!text.includes(token), 'Response must never echo raw token');
         }
+
+        // Firebase network/upstream outage must return sanitized 503 (never 401)
+        const unavailableRes = await fetch(`${baseUrl}/api/auth/me`, {
+          headers: { Authorization: 'Bearer auth-unavailable-token' },
+        });
+        assert.equal(unavailableRes.status, 503);
+        const unavailableText = await unavailableRes.text();
+        const unavailableParsed = JSON.parse(unavailableText) as { error: string; code?: string };
+        assert.equal(unavailableParsed.error, AUTH_SERVICE_UNAVAILABLE_ERROR);
+        assert.equal(unavailableParsed.code, AUTH_SERVICE_UNAVAILABLE_CODE);
+        assert.doesNotMatch(unavailableText, /ECONNREFUSED|internal-host|auth-unavailable-token/i);
       }
     );
 
@@ -442,7 +456,7 @@ test('integration: expired, revoked, wrong-project, wrong-issuer, and unavailabl
       assert.equal(call.checkRevoked, true, 'verifyIdToken must always check token revocation');
     }
     for (const line of loggedWarnings) {
-      assert.doesNotMatch(line, /secret-xyz-123|ECONNREFUSED|expired-token|revoked-token/i);
+      assert.doesNotMatch(line, /secret-xyz-123|ECONNREFUSED|expired-token|revoked-token|internal-host/i);
     }
   } finally {
     console.warn = originalWarn;
@@ -794,13 +808,17 @@ test('integration: production mode fails closed with sanitized 503 on Firestore 
   }
 });
 
-test('unit: classifyTokenVerificationError maps Firebase Admin codes to safe allowlisted categories', () => {
+test('unit: classifyTokenVerificationError maps Firebase Admin, IAM, config, and network errors accurately and separates 401 vs 503 categories', () => {
   assert.equal(classifyTokenVerificationError({ code: 'auth/id-token-expired' }), 'token_expired');
   assert.equal(classifyTokenVerificationError({ code: 'auth/id-token-revoked' }), 'token_revoked');
   assert.equal(classifyTokenVerificationError({ code: 'auth/user-disabled' }), 'user_disabled');
   assert.equal(classifyTokenVerificationError({ code: 'auth/user-not-found' }), 'user_not_found');
   assert.equal(
     classifyTokenVerificationError({ code: 'auth/argument-error' }),
+    'invalid_token_format_or_signature'
+  );
+  assert.equal(
+    classifyTokenVerificationError({ code: 'auth/invalid-id-token' }),
     'invalid_token_format_or_signature'
   );
   assert.equal(
@@ -820,14 +838,43 @@ test('unit: classifyTokenVerificationError maps Firebase Admin codes to safe all
     'firebase_auth_upstream_error'
   );
   assert.equal(
+    classifyTokenVerificationError({ code: 'app/network-error' }),
+    'firebase_auth_network_error'
+  );
+  assert.equal(
+    classifyTokenVerificationError({ code: 'ETIMEDOUT' }),
+    'firebase_auth_network_error'
+  );
+  assert.equal(
+    classifyTokenVerificationError(new Error('Error fetching public keys for Google certs')),
+    'firebase_auth_network_error'
+  );
+  assert.equal(
+    classifyTokenVerificationError(new FirebaseAdminConfigError('Missing credentials')),
+    'firebase_admin_config_error'
+  );
+  assert.equal(
     classifyTokenVerificationError({ code: 'FIREBASE_ADMIN_CONFIG_ERROR' }),
     'firebase_admin_config_error'
   );
   assert.equal(classifyTokenVerificationError(new Error('raw secret error')), 'verification_error');
   assert.equal(classifyTokenVerificationError(null), 'verification_error');
+
+  // Verify 401 vs 503 classification boundary
+  assert.equal(isAuthInfrastructureErrorCategory('token_expired'), false);
+  assert.equal(isAuthInfrastructureErrorCategory('token_revoked'), false);
+  assert.equal(isAuthInfrastructureErrorCategory('invalid_token_format_or_signature'), false);
+  assert.equal(isAuthInfrastructureErrorCategory('verification_error'), false);
+
+  assert.equal(isAuthInfrastructureErrorCategory('service_account_missing_auth_iam_permission'), true);
+  assert.equal(isAuthInfrastructureErrorCategory('invalid_admin_credential'), true);
+  assert.equal(isAuthInfrastructureErrorCategory('firebase_project_not_found'), true);
+  assert.equal(isAuthInfrastructureErrorCategory('firebase_auth_upstream_error'), true);
+  assert.equal(isAuthInfrastructureErrorCategory('firebase_auth_network_error'), true);
+  assert.equal(isAuthInfrastructureErrorCategory('firebase_admin_config_error'), true);
 });
 
-test('integration: auth middleware logs safe diagnostic category and endpoint on 401 without exposing secrets or raw errors', async () => {
+test('integration: auth middleware returns sanitized 503 for IAM/network/config failures and 401 for invalid client tokens without leaking secrets', async () => {
   const loggedWarnings: string[] = [];
   const originalWarn = console.warn;
   console.warn = (...args: unknown[]) => {
@@ -840,13 +887,21 @@ test('integration: auth middleware logs safe diagnostic category and endpoint on
         verifyIdToken: async (idToken: string, checkRevoked?: boolean) => {
           assert.equal(checkRevoked, true);
           if (idToken === 'iam-denied-token-secret-999') {
-            const err = Object.assign(
+            throw Object.assign(
               new Error(
                 'Credential implementation provided to initializeApp() via the "credential" property has insufficient permission. private_key=BEGIN_PRIVATE_KEY_LEAK'
               ),
               { code: 'auth/insufficient-permission' }
             );
-            throw err;
+          }
+          if (idToken === 'network-timeout-token-secret-666') {
+            throw Object.assign(
+              new Error('connect ETIMEDOUT 142.250.1.95:443 internal-sa@floodlens.iam.gserviceaccount.com'),
+              { code: 'ETIMEDOUT' }
+            );
+          }
+          if (idToken === 'config-error-token-secret-555') {
+            throw new FirebaseAdminConfigError('Missing secret FIREBASE_SERVICE_ACCOUNT_JSON');
           }
           if (idToken === 'wrong-aud-token-secret-888') {
             return {
@@ -861,37 +916,74 @@ test('integration: auth middleware logs safe diagnostic category and endpoint on
         },
       },
       async (baseUrl) => {
+        // 1. IAM insufficient permission -> sanitized 503
         const iamRes = await fetch(`${baseUrl}/api/auth/me`, {
           headers: { Authorization: 'Bearer iam-denied-token-secret-999' },
         });
-        assert.equal(iamRes.status, 401);
-        const iamBody = (await iamRes.json()) as { error: string };
-        assert.equal(iamBody.error, AUTH_INVALID_TOKEN_ERROR);
+        assert.equal(iamRes.status, 503);
+        const iamText = await iamRes.text();
+        const iamBody = JSON.parse(iamText) as { error: string; code?: string };
+        assert.equal(iamBody.error, AUTH_SERVICE_UNAVAILABLE_ERROR);
+        assert.equal(iamBody.code, AUTH_SERVICE_UNAVAILABLE_CODE);
+        assert.doesNotMatch(iamText, /BEGIN_PRIVATE_KEY_LEAK|iam-denied-token-secret-999/i);
 
+        // 2. Network timeout -> sanitized 503
+        const netRes = await fetch(`${baseUrl}/api/auth/me`, {
+          headers: { Authorization: 'Bearer network-timeout-token-secret-666' },
+        });
+        assert.equal(netRes.status, 503);
+        const netText = await netRes.text();
+        const netBody = JSON.parse(netText) as { error: string; code?: string };
+        assert.equal(netBody.error, AUTH_SERVICE_UNAVAILABLE_ERROR);
+        assert.equal(netBody.code, AUTH_SERVICE_UNAVAILABLE_CODE);
+        assert.doesNotMatch(netText, /ETIMEDOUT|gserviceaccount|142\.250/i);
+
+        // 3. Firebase Admin config error -> sanitized 503
+        const cfgRes = await fetch(`${baseUrl}/api/auth/me`, {
+          headers: { Authorization: 'Bearer config-error-token-secret-555' },
+        });
+        assert.equal(cfgRes.status, 503);
+        const cfgText = await cfgRes.text();
+        assert.doesNotMatch(cfgText, /FIREBASE_SERVICE_ACCOUNT_JSON/i);
+
+        // 4. Wrong audience -> 401
         const audRes = await fetch(`${baseUrl}/api/auth/me`, {
           headers: { Authorization: 'Bearer wrong-aud-token-secret-888' },
         });
         assert.equal(audRes.status, 401);
+        const audBody = (await audRes.json()) as { error: string };
+        assert.equal(audBody.error, AUTH_INVALID_TOKEN_ERROR);
 
+        // 5. Expired token -> 401
         const expRes = await fetch(`${baseUrl}/api/auth/me`, {
           headers: { Authorization: 'Bearer expired-secret-777' },
         });
         assert.equal(expRes.status, 401);
+        const expBody = (await expRes.json()) as { error: string };
+        assert.equal(expBody.error, AUTH_INVALID_TOKEN_ERROR);
       }
     );
 
-    assert.equal(loggedWarnings.length, 3);
+    assert.equal(loggedWarnings.length, 5);
     assert.match(
       loggedWarnings[0],
-      /endpoint=\/api\/auth\/me, category=service_account_missing_auth_iam_permission/
+      /HTTP 503, endpoint=\/api\/auth\/me, category=service_account_missing_auth_iam_permission/
     );
-    assert.match(loggedWarnings[1], /endpoint=\/api\/auth\/me, category=audience_mismatch/);
-    assert.match(loggedWarnings[2], /endpoint=\/api\/auth\/me, category=token_expired/);
+    assert.match(
+      loggedWarnings[1],
+      /HTTP 503, endpoint=\/api\/auth\/me, category=firebase_auth_network_error/
+    );
+    assert.match(
+      loggedWarnings[2],
+      /HTTP 503, endpoint=\/api\/auth\/me, category=firebase_admin_config_error/
+    );
+    assert.match(loggedWarnings[3], /HTTP 401, endpoint=\/api\/auth\/me, category=audience_mismatch/);
+    assert.match(loggedWarnings[4], /HTTP 401, endpoint=\/api\/auth\/me, category=token_expired/);
 
     for (const line of loggedWarnings) {
       assert.doesNotMatch(
         line,
-        /iam-denied-token-secret-999|wrong-aud-token-secret-888|expired-secret-777|BEGIN_PRIVATE_KEY_LEAK|other-firebase-project/
+        /iam-denied-token-secret-999|network-timeout-token-secret-666|config-error-token-secret-555|wrong-aud-token-secret-888|expired-secret-777|BEGIN_PRIVATE_KEY_LEAK|other-firebase-project|gserviceaccount|FIREBASE_SERVICE_ACCOUNT_JSON/
       );
     }
   } finally {
