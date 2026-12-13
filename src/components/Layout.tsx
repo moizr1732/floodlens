@@ -17,6 +17,7 @@ import {
   RefreshCw,
   RotateCcw,
   UserCheck,
+  UserPlus,
   Waves,
   X,
 } from 'lucide-react';
@@ -24,6 +25,7 @@ import {
   formatUserRoleLabel,
   getRoleBadgeClasses,
   isReviewerRole,
+  type AuthModalMode,
 } from './AuthModal.tsx';
 import { formatRelativeTime } from './SeverityIndicator.tsx';
 import type { AuthenticatedUser, UserRole } from '../types/incident.ts';
@@ -59,7 +61,7 @@ interface LayoutProps {
   authUser?: AuthenticatedUser | null;
   authRole?: UserRole | null;
   authLoading?: boolean;
-  onOpenAuthModal?: () => void;
+  onOpenAuthModal?: (mode?: AuthModalMode) => void;
   onSignOut?: () => Promise<void> | void;
   children: ReactNode;
 }
@@ -334,7 +336,7 @@ export function Layout({
                   type="button"
                   onClick={() => {
                     setMobileOpen(false);
-                    onOpenAuthModal();
+                    onOpenAuthModal('signin');
                   }}
                   className="font-semibold text-[#5EEAD4] hover:text-white whitespace-nowrap cursor-pointer"
                 >
@@ -461,7 +463,7 @@ export function Layout({
               <div className="flex items-center gap-1.5 shrink-0">
                 <button
                   type="button"
-                  onClick={onOpenAuthModal}
+                  onClick={() => onOpenAuthModal?.('signin')}
                   title={`Signed in as ${authUser.email || authUser.uid} (${formatUserRoleLabel(authRole)})`}
                   aria-label={`Account: ${authUser.email || authUser.uid}, role ${formatUserRoleLabel(authRole)}`}
                   className="inline-flex items-center gap-2 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs text-[#0F2740] transition-colors cursor-pointer max-w-[200px] sm:max-w-[250px]"
@@ -498,14 +500,24 @@ export function Layout({
               </div>
             ) : (
               onOpenAuthModal && (
-                <button
-                  type="button"
-                  onClick={onOpenAuthModal}
-                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-[#0F2740] text-xs sm:text-sm font-semibold transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <LogIn className="w-4 h-4 text-[#0F9488] shrink-0" aria-hidden="true" />
-                  <span>Sign In</span>
-                </button>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => onOpenAuthModal('signin')}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-[#0F2740] text-xs sm:text-sm font-semibold transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <LogIn className="w-4 h-4 text-[#0F9488] shrink-0" aria-hidden="true" />
+                    <span>Sign In</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onOpenAuthModal('signup')}
+                    className="hidden sm:inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#0F2740] hover:bg-[#173A59] text-white text-xs sm:text-sm font-semibold transition-colors duration-150 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <UserPlus className="w-4 h-4 text-[#5EEAD4] shrink-0" aria-hidden="true" />
+                    <span>Sign Up</span>
+                  </button>
+                </div>
               )
             )}
           </div>

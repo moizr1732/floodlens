@@ -165,13 +165,21 @@ test('AuthModalView renders empty when closed and renders sign-in, signup, and G
   assert.match(signInHtml, /role="dialog"/);
   assert.match(signInHtml, /Sign In to FloodLens/);
   assert.match(signInHtml, /Sign In with Email/);
+  assert.match(signInHtml, /aria-label="Show password"/);
+  assert.match(signInHtml, /Don&#x27;t have an account\?/);
   assert.match(signInHtml, /Create Account/);
   assert.match(signInHtml, /Continue with Google/);
+  assert.doesNotMatch(signInHtml, /id="auth-confirm-password"/);
 
   const signUpHtml = renderToStaticMarkup(
     React.createElement(AuthModalView, createAuthModalProps({ isOpen: true, initialMode: 'signup' }))
   );
+  assert.match(signUpHtml, /Create FloodLens Account/);
   assert.match(signUpHtml, /Display Name/);
+  assert.match(signUpHtml, /id="auth-confirm-password"/);
+  assert.match(signUpHtml, /Confirm Password/);
+  assert.match(signUpHtml, /aria-label="Show confirm password"/);
+  assert.match(signUpHtml, /Already have an account\?/);
   assert.match(signUpHtml, /Create Citizen Account/);
 });
 
@@ -192,6 +200,19 @@ test('AuthModalView renders signed-in user email, server-verified role, and sign
   assert.match(reviewerHtml, /Reviewer/);
   assert.match(reviewerHtml, /Refresh Role/);
   assert.match(reviewerHtml, /Sign Out/);
+  assert.doesNotMatch(reviewerHtml, /Email address is not yet verified/);
+
+  const unverifiedCitizenHtml = renderToStaticMarkup(
+    React.createElement(
+      AuthModalView,
+      createAuthModalProps({
+        user: { ...CITIZEN_USER, emailVerified: false },
+        role: 'citizen',
+        isAuthenticated: true,
+      })
+    )
+  );
+  assert.match(unverifiedCitizenHtml, /Email address is not yet verified/);
 
   const unconfiguredHtml = renderToStaticMarkup(
     React.createElement(
@@ -228,6 +249,7 @@ test('Layout header shows compact Sign In when signed out, email + role + Sign O
     React.createElement(Layout, { ...baseProps, authUser: null, authRole: null })
   );
   assert.match(guestHtml, /Sign In/);
+  assert.match(guestHtml, /Sign Up/);
   assert.doesNotMatch(guestHtml, /Reset Demo Data/);
   assert.match(guestHtml, /Reviewer access required for demo reset/);
 

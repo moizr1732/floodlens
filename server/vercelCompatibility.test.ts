@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import test from 'node:test';
@@ -21,6 +22,7 @@ import {
   listIncidents,
 } from './incidentRepository.ts';
 import { resolveTrustProxySetting } from './rateLimiter.ts';
+import type { Incident } from '../src/types/incident.ts';
 
 const SYNTHETIC_PRIVATE_KEY = [
   '-----BEGIN PRIVATE KEY-----',
@@ -515,4 +517,213 @@ test('regression: local development fallback outside Vercel remains available wh
   const result = await listIncidents({ getDb: () => failingDb, env: localDevEnv });
   assert.equal(result.source, 'json_fallback');
   assert.ok(Array.isArray(result.incidents) && result.incidents.length > 0);
+});
+
+test('regression: jose dependency override resolves CommonJS entry point for jwks-rsa compatibility on Vercel Node 22', () => {
+  const rootDir = process.cwd();
+  const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8')) as {
+    overrides?: Record<string, string>;
+  };
+
+  assert.equal(pkg.overrides?.jose, '4.15.9');
+
+  const cjsRequire = createRequire(import.meta.url);
+  const resolvedJosePath = cjsRequire.resolve('jose');
+  assert.match(resolvedJosePath, /jose[\\/]dist[\\/]node[\\/]cjs[\\/]index\.js$/);
+  assert.doesNotMatch(resolvedJosePath, /webapi[\\/]index\.js$/);
+
+  const joseCjs = cjsRequire('jose') as Record<string, unknown>;
+  assert.equal(typeof joseCjs.importJWK, 'function');
+  assert.equal(typeof joseCjs.exportSPKI, 'function');
+  assert.equal(typeof joseCjs.decodeJwt, 'function');
+  assert.equal(typeof joseCjs.decodeProtectedHeader, 'function');
+
+  const jwksUtils = cjsRequire('jwks-rsa/src/utils') as Record<string, unknown>;
+  assert.equal(typeof jwksUtils.retrieveSigningKeys, 'function');
+});
+
+test('regression: open public registration assigns citizen role with reporting access while reviewer routes remain strictly protected by REVIEWER_ALLOWLIST_EMAILS', async () => {
+  const sampleIncident: Incident = {
+    id: 'FL-DEMO-101',
+    title: 'Synthetic Basin Overtopping',
+    description: 'Demo record for RBAC verification.',
+    category: 'River Overflow',
+    severity: 'high',
+    reviewStatus: 'unverified',
+    locationName: 'North Basin Gauge',
+    sector: 'North Basin',
+    latitude: 45.524,
+    longitude: -122.674,
+    reportedBy: 'Demo Sensor',
+    reportedAt: '2026-06-01T12:00:00.000Z',
+    updatedAt: '2026-06-01T12:00:00.000Z',
+    isDemo: true,
+    aiAnalysis: null,
+    reviewerNotes: 'Internal reviewer triage note',
+    auditLog: [],
+  };
+
+  let persistedRecord: Incident = { ...sampleIncident };
+  const createdRecords: Incident[] = [];
+
+  const app = createApiApp({
+    expectedProjectId: EXPECTED_FIREBASE_PROJECT_ID,
+    reviewerAllowlistEmails: ['authorized-reviewer@example.test'],
+    listIncidents: async () => ({
+      incidents: [persistedRecord, ...createdRecords],
+      source: 'firestore',
+    }),
+    getIncidentById: async (id) => (id === persistedRecord.id ? persistedRecord : null),
+    saveNewIncident: async (incident) => {
+      createdRecords.push(incident);
+      return { incident, persistedTo: 'firestore' };
+    },
+    updateIncidentRecord: async (updated) => {
+      persistedRecord = updated;
+      return { incident: updated, persistedTo: 'firestore' };
+    },
+    verifyIdToken: async (token) => {
+      if (token === 'reviewer-verified-token') {
+        return {
+          uid: 'reviewer-uid-1',
+          aud: EXPECTED_FIREBASE_PROJECT_ID,
+          iss: `https://securetoken.google.com/${EXPECTED_FIREBASE_PROJECT_ID}`,
+          email: 'authorized-reviewer@example.test',
+          email_verified: true,
+          name: 'Operations Reviewer',
+        };
+      }
+      if (token === 'reviewer-unverified-token') {
+        return {
+          uid: 'reviewer-uid-unverified',
+          aud: EXPECTED_FIREBASE_PROJECT_ID,
+          iss: `https://securetoken.google.com/${EXPECTED_FIREBASE_PROJECT_ID}`,
+          email: 'authorized-reviewer@example.test',
+          email_verified: false,
+        };
+      }
+      if (token === 'new-public-signup-token') {
+        return {
+          uid: 'public-user-uid-1',
+          aud: EXPECTED_FIREBASE_PROJECT_ID,
+          iss: `https://securetoken.google.com/${EXPECTED_FIREBASE_PROJECT_ID}`,
+          email: 'new-visitor@example.test',
+          email_verified: false,
+          name: 'Public Visitor',
+        };
+      }
+      throw new Error('Invalid token');
+    },
+  });
+
+  const server = await new Promise<import('node:http').Server>((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+
+  try {
+    const { port } = server.address() as AddressInfo;
+    const base = `http://127.0.0.1:${port}`;
+
+    // 1. Public visitor gets redacted incident list and 401 on reviewer route
+    const publicIncRes = await fetch(`${base}/api/incidents`);
+    assert.equal(publicIncRes.status, 200);
+    const publicIncBody = (await publicIncRes.json()) as {
+      incidents: Array<{ reviewerNotes?: string }>;
+    };
+    assert.equal(publicIncBody.incidents.length, 1);
+    assert.equal(publicIncBody.incidents[0].reviewerNotes, undefined);
+
+    const unauthReviewRes = await fetch(`${base}/api/incidents/FL-DEMO-101/review`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reviewStatus: 'verified', severity: 'high', reviewerName: 'Anon' }),
+    });
+    assert.equal(unauthReviewRes.status, 401);
+
+    // 2. Newly registered public email/password user gets citizen role immediately,
+    //    can submit incident reports without manual approval, and gets 403 on reviewer routes
+    const citizenMeRes = await fetch(`${base}/api/auth/me`, {
+      headers: { Authorization: 'Bearer new-public-signup-token' },
+    });
+    assert.equal(citizenMeRes.status, 200);
+    const citizenMeBody = (await citizenMeRes.json()) as { user: { role: string; email: string } };
+    assert.equal(citizenMeBody.user.role, 'citizen');
+    assert.equal(citizenMeBody.user.email, 'new-visitor@example.test');
+
+    const citizenCreateRes = await fetch(`${base}/api/incidents`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer new-public-signup-token',
+      },
+      body: JSON.stringify({
+        title: 'Flooded crosswalk on Pine Street',
+        description: 'Standing water blocking curb ramp after heavy rain.',
+        category: 'Road Flooding',
+        severity: 'medium',
+        locationName: 'Pine St & 3rd Ave',
+        sector: 'North Basin',
+        latitude: 45.5245,
+        longitude: -122.6742,
+        reportedBy: 'Public Visitor',
+        runAiAnalysis: false,
+      }),
+    });
+    assert.equal(citizenCreateRes.status, 201);
+    assert.equal(createdRecords.length, 1);
+    assert.equal(createdRecords[0].submittedByUid, 'public-user-uid-1');
+
+    const citizenReviewRes = await fetch(`${base}/api/incidents/FL-DEMO-101/review`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer new-public-signup-token',
+      },
+      body: JSON.stringify({ reviewStatus: 'verified', severity: 'high', reviewerName: 'Citizen' }),
+    });
+    assert.equal(citizenReviewRes.status, 403);
+
+    // 3. Unverified allowlisted email stays citizen (fail-closed against unverified signup hijacking)
+    const unverifiedMeRes = await fetch(`${base}/api/auth/me`, {
+      headers: { Authorization: 'Bearer reviewer-unverified-token' },
+    });
+    assert.equal(unverifiedMeRes.status, 200);
+    const unverifiedMeBody = (await unverifiedMeRes.json()) as { user: { role: string } };
+    assert.equal(unverifiedMeBody.user.role, 'citizen');
+
+    // 4. Verified allowlisted reviewer gets reviewer role and 200 on review update
+    const reviewerMeRes = await fetch(`${base}/api/auth/me`, {
+      headers: { Authorization: 'Bearer reviewer-verified-token' },
+    });
+    assert.equal(reviewerMeRes.status, 200);
+    const reviewerMeBody = (await reviewerMeRes.json()) as {
+      user: { role: string; email: string };
+    };
+    assert.equal(reviewerMeBody.user.role, 'reviewer');
+    assert.equal(reviewerMeBody.user.email, 'authorized-reviewer@example.test');
+
+    const reviewerUpdateRes = await fetch(`${base}/api/incidents/FL-DEMO-101/review`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer reviewer-verified-token',
+      },
+      body: JSON.stringify({
+        reviewStatus: 'verified',
+        severity: 'high',
+        reviewerName: 'Operations Reviewer',
+        reviewerNotes: 'Verified during operations review.',
+      }),
+    });
+    assert.equal(reviewerUpdateRes.status, 200);
+    const reviewerUpdateBody = (await reviewerUpdateRes.json()) as {
+      incident: { reviewStatus: string; reviewedByUid?: string };
+    };
+    assert.equal(reviewerUpdateBody.incident.reviewStatus, 'verified');
+    assert.equal(reviewerUpdateBody.incident.reviewedByUid, 'reviewer-uid-1');
+  } finally {
+    await new Promise<void>((resolve, reject) => {
+      server.close((err) => (err ? reject(err) : resolve()));
+    });
+  }
 });

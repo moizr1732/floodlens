@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { motion, MotionConfig } from 'motion/react';
 import { AlertCircle, RefreshCw, X } from 'lucide-react';
-import { AuthModal } from './components/AuthModal.tsx';
+import { AuthModal, type AuthModalMode } from './components/AuthModal.tsx';
 import { CopilotDrawer } from './components/CopilotDrawer.tsx';
 import { Layout, type NavRoute, type ResetFeedback } from './components/Layout.tsx';
 import { useAuth } from './contexts/AuthContext.tsx';
@@ -57,7 +57,13 @@ function formatResetErrorMessage(err: unknown): string {
 export default function App() {
   const { user, role, authLoading, isAuthenticated, signOut } = useAuth();
   const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [authModalMode, setAuthModalMode] = useState<AuthModalMode>('signin');
   const [route, setRoute] = useState<NavRoute>('overview');
+
+  const openAuthModal = useCallback((mode: AuthModalMode = 'signin') => {
+    setAuthModalMode(mode);
+    setAuthModalOpen(true);
+  }, []);
   const [incidents, setIncidents] = useState<Incident[]>([]);
   const [health, setHealth] = useState<HealthStatus | null>(null);
   const [selectedIncidentId, setSelectedIncidentId] = useState<string | null>(null);
@@ -217,7 +223,7 @@ export default function App() {
         authUser={user}
         authRole={role}
         authLoading={authLoading}
-        onOpenAuthModal={() => setAuthModalOpen(true)}
+        onOpenAuthModal={openAuthModal}
         onSignOut={signOut}
       >
         {refreshError && (
@@ -375,7 +381,11 @@ export default function App() {
         onRequireAuth={() => setAuthModalOpen(true)}
       />
 
-      <AuthModal isOpen={authModalOpen} onClose={() => setAuthModalOpen(false)} />
+      <AuthModal
+        isOpen={authModalOpen}
+        onClose={() => setAuthModalOpen(false)}
+        initialMode={authModalMode}
+      />
     </MotionConfig>
   );
 }

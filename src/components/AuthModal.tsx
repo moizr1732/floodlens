@@ -2,6 +2,8 @@ import { useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
+  Eye,
+  EyeOff,
   Loader2,
   LogIn,
   LogOut,
@@ -93,6 +95,9 @@ export function AuthModalView({
   const [displayName, setDisplayName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [googleLoading, setGoogleLoading] = useState(false);
   const [refreshingRole, setRefreshingRole] = useState(false);
@@ -109,6 +114,9 @@ export function AuthModalView({
     setLocalError(null);
     setStatusMessage(null);
     setPassword('');
+    setConfirmPassword('');
+    setShowPassword(false);
+    setShowConfirmPassword(false);
     const timer = window.setTimeout(() => {
       if (!isAuthenticated) {
         emailInputRef.current?.focus();
@@ -140,6 +148,8 @@ export function AuthModalView({
   const handleModeSwitch = (nextMode: AuthModalMode) => {
     if (busy) return;
     setMode(nextMode);
+    setConfirmPassword('');
+    setShowConfirmPassword(false);
     setLocalError(null);
     setStatusMessage(null);
   };
@@ -154,9 +164,19 @@ export function AuthModalView({
       return;
     }
 
-    if (mode === 'signup' && password.length < 6) {
-      setLocalError('Password must be at least 6 characters.');
-      return;
+    if (mode === 'signup') {
+      if (password.length < 6) {
+        setLocalError('Password must be at least 6 characters.');
+        return;
+      }
+      if (!confirmPassword) {
+        setLocalError('Please confirm your password.');
+        return;
+      }
+      if (password !== confirmPassword) {
+        setLocalError('Passwords do not match. Please re-enter your password.');
+        return;
+      }
     }
 
     setSubmitting(true);
@@ -169,6 +189,7 @@ export function AuthModalView({
         await signUpWithEmail(trimmedEmail, password, displayName.trim() || undefined);
       }
       setPassword('');
+      setConfirmPassword('');
       onClose();
     } catch (err) {
       setLocalError(err instanceof Error ? err.message : 'Authentication failed. Please try again.');
@@ -257,12 +278,18 @@ export function AuthModalView({
                 id="floodlens-auth-modal-title"
                 className="text-base font-bold tracking-tight text-white truncate"
               >
-                {isAuthenticated ? 'FloodLens Account' : 'Sign In to FloodLens'}
+                {isAuthenticated
+                  ? 'FloodLens Account'
+                  : mode === 'signup'
+                    ? 'Create FloodLens Account'
+                    : 'Sign In to FloodLens'}
               </h2>
               <p className="text-[11px] text-slate-300 truncate">
                 {isAuthenticated
                   ? 'Server-verified session & role'
-                  : 'Authenticate for reporting, Copilot, or review'}
+                  : mode === 'signup'
+                    ? 'Open public registration — start reporting immediately'
+                    : 'Sign in for incident reporting, Copilot, or review'}
               </p>
             </div>
           </div>
@@ -320,6 +347,13 @@ export function AuthModalView({
                 <p className="text-xs text-slate-600 leading-relaxed border-t border-slate-200/70 pt-2.5">
                   {getRolePermissionSummary(role)}
                 </p>
+
+                {role === 'citizen' && user.emailVerified === false && (
+                  <p className="text-[11px] text-amber-900 bg-amber-50 border border-amber-200/90 rounded-md px-2.5 py-2 leading-relaxed">
+                    Email address is not yet verified. Reviewer allowlist permissions require a
+                    verified email address.
+                  </p>
+                )}
               </div>
 
               {statusMessage && (
@@ -500,20 +534,74 @@ export function AuthModalView({
                   >
                     Password
                   </label>
-                  <input
-                    id="auth-password"
-                    type="password"
-                    required
-                    autoComplete={mode === 'signin' ? 'current-password' : 'new-password'}
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    disabled={busy || !isAuthConfigured}
-                    placeholder={
-                      mode === 'signup' ? 'At least 6 characters' : 'Enter your password'
-                    }
-                    className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg text-[#0F2740] placeholder:text-slate-400 focus:outline-none focus:border-[#0F9488] disabled:bg-slate-50"
-                  />
+                  <div className="relative">
+                    <input
+                      id="auth-password"
+                      type={showPassword ? 'text' : 'password'}
+                      required
+                      autoComplete={mode === 'signin' ? 'current-password' : 'new-password'}
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      disabled={busy || !isAuthConfigured}
+                      placeholder={
+                        mode === 'signup' ? 'At least 6 characters' : 'Enter your password'
+                      }
+                      className="w-full pl-3 pr-10 py-2 text-sm bg-white border border-slate-200 rounded-lg text-[#0F2740] placeholder:text-slate-400 focus:outline-none focus:border-[#0F9488] disabled:bg-slate-50"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPassword((prev) => !prev)}
+                      disabled={busy || !isAuthConfigured}
+                      aria-label={showPassword ? 'Hide password' : 'Show password'}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 p-1.5 rounded-md text-slate-400 hover:text-[#0F2740] disabled:opacity-50 transition-colors cursor-pointer"
+                    >
+                      {showPassword ? (
+                        <EyeOff className="w-4 h-4" aria-hidden="true" />
+                      ) : (
+                        <Eye className="w-4 h-4" aria-hidden="true" />
+                      )}
+                    </button>
+                  </div>
                 </div>
+
+                {mode === 'signup' && (
+                  <div>
+                    <label
+                      htmlFor="auth-confirm-password"
+                      className="block text-xs font-semibold text-slate-700 mb-1"
+                    >
+                      Confirm Password
+                    </label>
+                    <div className="relative">
+                      <input
+                        id="auth-confirm-password"
+                        type={showConfirmPassword ? 'text' : 'password'}
+                        required
+                        autoComplete="new-password"
+                        value={confirmPassword}
+                        onChange={(e) => setConfirmPassword(e.target.value)}
+                        disabled={busy || !isAuthConfigured}
+                        placeholder="Re-enter your password"
+                        className="w-full pl-3 pr-10 py-2 text-sm bg-white border border-slate-200 rounded-lg text-[#0F2740] placeholder:text-slate-400 focus:outline-none focus:border-[#0F9488] disabled:bg-slate-50"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowConfirmPassword((prev) => !prev)}
+                        disabled={busy || !isAuthConfigured}
+                        aria-label={
+                          showConfirmPassword ? 'Hide confirm password' : 'Show confirm password'
+                        }
+                        className="absolute right-2 top-1/2 -translate-y-1/2 p-1.5 rounded-md text-slate-400 hover:text-[#0F2740] disabled:opacity-50 transition-colors cursor-pointer"
+                      >
+                        {showConfirmPassword ? (
+                          <EyeOff className="w-4 h-4" aria-hidden="true" />
+                        ) : (
+                          <Eye className="w-4 h-4" aria-hidden="true" />
+                        )}
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 <button
                   type="submit"
@@ -574,9 +662,38 @@ export function AuthModalView({
                 <span>{googleLoading ? 'Opening Google Sign-In...' : 'Continue with Google'}</span>
               </button>
 
+              <div className="pt-1 text-center text-xs text-slate-600">
+                {mode === 'signin' ? (
+                  <p>
+                    Don&apos;t have an account?{' '}
+                    <button
+                      type="button"
+                      onClick={() => handleModeSwitch('signup')}
+                      disabled={busy}
+                      className="font-semibold text-[#0F9488] hover:text-[#0D7F75] underline underline-offset-2 disabled:opacity-50 cursor-pointer"
+                    >
+                      Create Account
+                    </button>
+                  </p>
+                ) : (
+                  <p>
+                    Already have an account?{' '}
+                    <button
+                      type="button"
+                      onClick={() => handleModeSwitch('signin')}
+                      disabled={busy}
+                      className="font-semibold text-[#0F9488] hover:text-[#0D7F75] underline underline-offset-2 disabled:opacity-50 cursor-pointer"
+                    >
+                      Sign In
+                    </button>
+                  </p>
+                )}
+              </div>
+
               <p className="text-[11px] text-slate-500 text-center leading-relaxed">
-                New accounts receive the Citizen role by default. Roles are verified by the
-                FloodLens server; public incident views remain open without signing in.
+                Anyone can register with an email and password to submit reports and use AI
+                Copilot immediately. New accounts receive the Citizen role by default; reviewer
+                permissions are verified strictly on the server.
               </p>
             </div>
           )}
